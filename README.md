@@ -218,6 +218,9 @@ fn handler(res: *httpz.Response) !void {
 
 See `examples/demo/` for a complete working example.
 
+Benchmark characteristics may change as runtime rendering and compiled
+rendering continue to converge in behavior.
+
 ---
 
 ## ViewEngine Options
@@ -240,7 +243,9 @@ var engine = pugz.ViewEngine.init(.{
 
 ## Memory Management
 
-Always use an `ArenaAllocator` for rendering. Template rendering creates many small allocations that should be freed together after the response is sent.
+An `ArenaAllocator` is recommended for request-scoped rendering. Template
+rendering creates many small allocations, so short-lived allocators are often
+a good fit.
 
 ```zig
 var arena = std.heap.ArenaAllocator.init(allocator);
