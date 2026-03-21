@@ -31,7 +31,7 @@ their original ISC license; see `vendor/mujs/COPYING`.
 Add pugz as a dependency in your `build.zig.zon`:
 
 ```bash
-zig fetch --save "git+https://github.com/<your-user>/<your-fork>#main"
+zig fetch --save "git+https://github.com/marramtommot/pugz#main"
 ```
 
 If you want the original project instead of this fork, use
