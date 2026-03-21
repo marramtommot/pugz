@@ -286,8 +286,8 @@ outperforming direct runtime rendering by a large margin, while direct runtime
 rendering in this fork trades some throughput for better behavioral parity with
 compiled templates.
 
-Benchmark numbers depend heavily on machine, allocator behavior, and workload
-shape, so the README intentionally avoids pinning exact results.
+Exact benchmark numbers are omitted here because they depend heavily on
+machine, allocator behavior, and workload shape.
 
 ### Run Benchmarks
 
