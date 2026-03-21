@@ -1,9 +1,12 @@
 const std = @import("std");
+
 pub const compile_tpls = @import("src/compile_tpls.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+
+    const mujs_dir = b.path("vendor/mujs");
 
     // Main pugz module
     const mod = b.addModule("pugz", .{
@@ -11,6 +14,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    configureMujs(mod, mujs_dir);
 
     // ============================================================================
     // CLI Tool - Pug Template Compiler
@@ -26,6 +30,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    cli_exe.linkLibC();
     b.installArtifact(cli_exe);
 
     // CLI run step for manual testing
@@ -44,6 +49,7 @@ pub fn build(b: *std.Build) void {
     const mod_tests = b.addTest(.{
         .root_module = mod,
     });
+    mod_tests.linkLibC();
     const run_mod_tests = b.addRunArtifact(mod_tests);
 
     // Source file unit tests
@@ -53,6 +59,7 @@ pub fn build(b: *std.Build) void {
         "src/runtime.zig",
         "src/template.zig",
         "src/codegen.zig",
+        "src/zig_codegen_test.zig",
         "src/strip_comments.zig",
         "src/linker.zig",
         "src/load.zig",
@@ -69,6 +76,8 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
             }),
         });
+        configureMujs(file_tests.root_module, mujs_dir);
+        file_tests.linkLibC();
         source_test_steps[i] = b.addRunArtifact(file_tests);
     }
 
@@ -81,6 +90,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "pugz", .module = mod },
             },
+            .link_libc = true,
         }),
     });
     const run_test_all = b.addRunArtifact(test_all);
@@ -123,6 +133,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "pugz", .module = mod },
                 .{ .name = "bench_compiled", .module = bench_compiled_mod },
             },
+            .link_libc = true,
         }),
     });
     b.installArtifact(bench_exe);
@@ -159,6 +170,7 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{
                     .{ .name = "generated", .module = generated_mod },
                 },
+                .link_libc = true,
             }),
         });
         b.installArtifact(example_compiled);
@@ -178,6 +190,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "pugz", .module = mod },
             },
+            .link_libc = true,
         }),
     });
     b.installArtifact(test_includes_exe);
@@ -188,6 +201,19 @@ pub fn build(b: *std.Build) void {
 
     // Add template compile test
     addTemplateCompileTest(b);
+}
+
+fn configureMujs(module: *std.Build.Module, mujs_dir: std.Build.LazyPath) void {
+    module.addIncludePath(mujs_dir);
+    module.addCSourceFiles(.{
+        .root = mujs_dir,
+        .files = &.{"one.c"},
+        .flags = &.{
+            "-std=c99",
+            "-fno-sanitize=undefined",
+            "-D_GNU_SOURCE",
+        },
+    });
 }
 
 // Public API for other build.zig files to use

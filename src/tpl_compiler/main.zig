@@ -5,15 +5,13 @@
 //   pug-compile --dir views --out generated
 
 const std = @import("std");
-const pugz = @import("pugz");
 const fs = std.fs;
 const mem = std.mem;
-const pug = pugz.pug;
-const template = pugz.template;
+
+const pugz = @import("pugz");
 const view_engine = pugz.view_engine;
 const mixin = pugz.mixin;
-const zig_codegen = pugz.zig_codegen;
-const Codegen = zig_codegen.Codegen;
+const compile_core = pugz.compile_core;
 
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
@@ -86,61 +84,22 @@ fn printUsage() !void {
 fn compileSingleFile(allocator: mem.Allocator, input_path: []const u8, output_path: []const u8, views_dir: ?[]const u8, output_base_dir: ?[]const u8) !void {
     std.debug.print("Compiling {s} -> {s}\n", .{ input_path, output_path });
 
-    // Use ViewEngine to properly resolve extends, includes, and mixins at build time
-    const view_basedir = views_dir orelse if (fs.path.dirname(input_path)) |dir| dir else ".";
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const temp_allocator = arena.allocator();
 
-    // Initialize ViewEngine with views directory
+    const view_basedir = views_dir orelse compile_core.detectViewsRoot(input_path);
+
     var engine = view_engine.ViewEngine.init(.{
         .views_dir = view_basedir,
     });
     defer engine.deinit();
 
-    // Initialize mixin registry
-    var registry = mixin.MixinRegistry.init(allocator);
+    var registry = mixin.MixinRegistry.init(temp_allocator);
     defer registry.deinit();
-
-    // Get the template path relative to views_dir
-    const template_path = if (mem.startsWith(u8, input_path, view_basedir)) blk: {
-        const rel = input_path[view_basedir.len..];
-        // Skip leading slash
-        break :blk if (rel.len > 0 and rel[0] == '/') rel[1..] else rel;
-    } else input_path;
-
-    // Remove .pug extension if present
-    const template_name = if (mem.endsWith(u8, template_path, ".pug"))
-        template_path[0 .. template_path.len - 4]
-    else
-        template_path;
-
-    // Parse template with full resolution (handles includes, extends, mixins)
-    const final_ast = try engine.parseTemplate(allocator, template_name, &registry);
-
-    // Expand mixin calls into concrete AST nodes for codegen
-    const expanded_ast = try mixin.expandMixins(allocator, final_ast, &registry);
-    // Note: Don't free final_ast as it's managed by the ViewEngine
-    // The normalized_source is intentionally leaked as AST strings point into it
-    // Both will be cleaned up by the allocator when the CLI exits
-
-    // Extract field names from final resolved AST
-    const fields = try zig_codegen.extractFieldNames(allocator, expanded_ast);
-    defer {
-        for (fields) |field| allocator.free(field);
-        allocator.free(fields);
-    }
-
-    std.debug.print("  Found {d} data fields: ", .{fields.len});
-    for (fields, 0..) |field, i| {
-        if (i > 0) std.debug.print(", ", .{});
-        std.debug.print("{s}", .{field});
-    }
-    std.debug.print("\n", .{});
-
-    // Generate function name from file path (always "render")
-    const function_name = "render"; // Always use "render", no allocation needed
 
     // Calculate relative path to helpers.zig from output file
     var helpers_path: ?[]const u8 = null;
-    defer if (helpers_path) |hp| allocator.free(hp);
 
     if (output_base_dir) |base_dir| {
         // Get the relative path from output file to the base output directory
@@ -160,24 +119,26 @@ fn compileSingleFile(allocator: mem.Allocator, input_path: []const u8, output_pa
 
                 // Build "../" prefix for each level
                 var path_buf: std.ArrayList(u8) = .{};
-                defer path_buf.deinit(allocator);
+                defer path_buf.deinit(temp_allocator);
                 for (0..depth) |_| {
-                    try path_buf.appendSlice(allocator, "../");
+                    try path_buf.appendSlice(temp_allocator, "../");
                 }
-                try path_buf.appendSlice(allocator, "helpers.zig");
-                helpers_path = try path_buf.toOwnedSlice(allocator);
+                try path_buf.appendSlice(temp_allocator, "helpers.zig");
+                helpers_path = try path_buf.toOwnedSlice(temp_allocator);
             }
         }
     }
 
-    // Generate Zig code from final resolved AST
-    var codegen = Codegen.init(allocator);
-    defer codegen.deinit();
+    const zig_code = try compile_core.generateTemplateCode(
+        temp_allocator,
+        &engine,
+        &registry,
+        input_path,
+        view_basedir,
+        helpers_path,
+        true,
+    );
 
-    const zig_code = try codegen.generate(expanded_ast, function_name, fields, helpers_path);
-    defer allocator.free(zig_code);
-
-    // Write output file
     try fs.cwd().writeFile(.{ .sub_path = output_path, .data = zig_code });
 
     std.debug.print("  Generated {d} bytes of Zig code\n", .{zig_code.len});
@@ -192,8 +153,7 @@ fn compileDirectory(allocator: mem.Allocator, input_dir: []const u8, output_dir:
         if (err != error.PathAlreadyExists) return err;
     };
 
-    // Find all .pug files in input_dir recursively
-    const pug_files = try findPugFiles(allocator, input_dir);
+    const pug_files = try compile_core.findPugFiles(allocator, input_dir);
     defer {
         for (pug_files) |file| allocator.free(file);
         allocator.free(pug_files);
@@ -212,75 +172,44 @@ fn compileDirectory(allocator: mem.Allocator, input_dir: []const u8, output_dir:
         template_map.deinit();
     }
 
-    // Compile each file
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
     for (pug_files) |pug_file| {
         std.debug.print("Processing: {s}\n", .{pug_file});
-
-        // Generate output path (relative to input_dir)
-        const rel_path = if (mem.startsWith(u8, pug_file, input_dir))
-            pug_file[input_dir.len..]
-        else
-            pug_file;
-
-        // Skip leading slash
-        const trimmed_rel = if (rel_path.len > 0 and rel_path[0] == '/')
-            rel_path[1..]
-        else
-            rel_path;
-
-        // Replace .pug with .zig
-        const output_rel = try mem.replaceOwned(u8, allocator, trimmed_rel, ".pug", ".zig");
-        defer allocator.free(output_rel);
-
-        const output_path = try fs.path.join(allocator, &.{ output_dir, output_rel });
-        defer allocator.free(output_path);
-
-        // Create parent directories for output
-        if (fs.path.dirname(output_path)) |parent| {
-            try fs.cwd().makePath(parent);
-        }
-
-        // Compile the file (pass input_dir as views_dir for includes/extends resolution)
-        compileSingleFile(allocator, pug_file, output_path, input_dir, output_dir) catch |err| {
-            std.debug.print("  ERROR: Failed to compile {s}: {}\n", .{ pug_file, err });
-            continue;
-        };
-
-        // Track for root.zig: template name -> output file path
-        // Convert "pages/home.pug" -> "pages_home"
-        const template_name = try makeTemplateName(allocator, trimmed_rel);
-        const output_rel_copy = try allocator.dupe(u8, output_rel);
-
-        try template_map.put(template_name, output_rel_copy);
     }
 
-    // Copy helpers.zig to generated directory
-    try copyHelpersZig(allocator, output_dir);
+    try compile_core.compileDirectoryFlat(
+        allocator,
+        arena.allocator(),
+        input_dir,
+        input_dir,
+        output_dir,
+        &template_map,
+        true,
+    );
 
-    // Generate root.zig
+    try copyHelpersZig(allocator, output_dir);
     try generateRootZig(allocator, output_dir, &template_map);
 }
 
 /// Copy helpers.zig to the generated directory so generated templates can import it
 fn copyHelpersZig(allocator: mem.Allocator, output_dir: []const u8) !void {
-    const helpers_source = @embedFile("helpers_template.zig");
-
+    try compile_core.copyHelpersZig(allocator, output_dir);
     const output_path = try fs.path.join(allocator, &.{ output_dir, "helpers.zig" });
     defer allocator.free(output_path);
-
-    try fs.cwd().writeFile(.{ .sub_path = output_path, .data = helpers_source });
     std.debug.print("Copied helpers.zig to {s}\n", .{output_path});
 }
 
 /// Generate root.zig that exports all compiled templates
 fn generateRootZig(allocator: mem.Allocator, output_dir: []const u8, template_map: *std.StringHashMap([]const u8)) !void {
-    var output: std.ArrayList(u8) = .{};
-    defer output.deinit(allocator);
+    try compile_core.generateRootZig(
+        allocator,
+        output_dir,
+        template_map,
+        "// Auto-generated by pug-compile\n// This file exports all compiled templates",
+    );
 
-    try output.appendSlice(allocator, "// Auto-generated by pug-compile\n");
-    try output.appendSlice(allocator, "// This file exports all compiled templates\n\n");
-
-    // Sort template names for consistent output
     var names: std.ArrayList([]const u8) = .{};
     defer names.deinit(allocator);
 
@@ -291,125 +220,5 @@ fn generateRootZig(allocator: mem.Allocator, output_dir: []const u8, template_ma
 
     const names_slice = try names.toOwnedSlice(allocator);
     defer allocator.free(names_slice);
-
-    std.mem.sort([]const u8, names_slice, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lessThan);
-
-    // Generate imports and exports
-    for (names_slice) |name| {
-        const file_path = template_map.get(name).?;
-
-        // Remove .zig extension for import
-        const import_path = file_path[0 .. file_path.len - 4];
-
-        try output.appendSlice(allocator, "pub const ");
-        if (std.ascii.isAlphabetic(name[0])) {
-            try output.appendSlice(allocator, name);
-        } else {
-            const a = try allocator.alloc(u8, name.len + 1);
-            defer allocator.free(a);
-            @memcpy(a[0..1], "_");
-            @memcpy(a[1..], name);
-            try output.appendSlice(allocator, a);
-        }
-
-        try output.appendSlice(allocator, " = @import(\"");
-        // Use ./ prefix for relative file imports
-        try output.appendSlice(allocator, "./");
-        try output.appendSlice(allocator, import_path);
-        try output.appendSlice(allocator, ".zig\");\n");
-    }
-
-    // Write root.zig
-    const root_path = try fs.path.join(allocator, &.{ output_dir, "root.zig" });
-    defer allocator.free(root_path);
-
-    try fs.cwd().writeFile(.{ .sub_path = root_path, .data = output.items });
-    std.debug.print("\nGenerated {s} with {d} templates\n", .{ root_path, names_slice.len });
-}
-
-/// Find all .pug files in a directory recursively
-fn findPugFiles(allocator: mem.Allocator, dir_path: []const u8) ![][]const u8 {
-    var results: std.ArrayList([]const u8) = .{};
-    errdefer {
-        for (results.items) |item| allocator.free(item);
-        results.deinit(allocator);
-    }
-
-    try findPugFilesRecursive(allocator, dir_path, &results);
-
-    return results.toOwnedSlice(allocator);
-}
-
-fn findPugFilesRecursive(allocator: mem.Allocator, dir_path: []const u8, results: *std.ArrayList([]const u8)) !void {
-    var dir = try fs.cwd().openDir(dir_path, .{ .iterate = true });
-    defer dir.close();
-
-    var iter = dir.iterate();
-    while (try iter.next()) |entry| {
-        const full_path = try fs.path.join(allocator, &.{ dir_path, entry.name });
-        errdefer allocator.free(full_path);
-
-        switch (entry.kind) {
-            .file => {
-                if (mem.endsWith(u8, entry.name, ".pug")) {
-                    try results.append(allocator, full_path);
-                } else {
-                    allocator.free(full_path);
-                }
-            },
-            .directory => {
-                // Recurse into subdirectory
-                try findPugFilesRecursive(allocator, full_path, results);
-                allocator.free(full_path);
-            },
-            else => {
-                allocator.free(full_path);
-            },
-        }
-    }
-}
-
-/// Convert file path to valid Zig function name
-/// Examples:
-///   "home.pug" -> "render"
-///   "pages/home.pug" -> "render"
-///   "layouts/main.pug" -> "render"
-fn makeFunctionName(allocator: mem.Allocator, path: []const u8) ![]const u8 {
-    _ = allocator;
-    _ = path;
-
-    // Always use "render" as the function name
-    // Each template is in its own file, so the file name provides the namespace
-    return "render";
-}
-
-/// Convert template path to valid Zig identifier
-/// Examples:
-///   "home.pug" -> "home"
-///   "pages/home.pug" -> "pages_home"
-///   "layouts/main.pug" -> "layouts_main"
-fn makeTemplateName(allocator: mem.Allocator, path: []const u8) ![]const u8 {
-    // Remove .pug extension
-    const without_ext = if (mem.endsWith(u8, path, ".pug"))
-        path[0 .. path.len - 4]
-    else
-        path;
-
-    // Replace / and - with _
-    var result: std.ArrayList(u8) = .{};
-    defer result.deinit(allocator);
-
-    for (without_ext) |c| {
-        if (c == '/' or c == '-' or c == '.') {
-            try result.append(allocator, '_');
-        } else {
-            try result.append(allocator, c);
-        }
-    }
-
-    return result.toOwnedSlice(allocator);
+    std.debug.print("\nGenerated {s}/root.zig with {d} templates\n", .{ output_dir, names_slice.len });
 }

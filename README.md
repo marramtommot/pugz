@@ -2,6 +2,18 @@
 
 A Pug template engine written in Zig. Templates are parsed and rendered with data at runtime.
 
+## Fork Status
+
+This repository is currently maintained as a fork of the original
+[`ankitpatial/pugz`](https://github.com/ankitpatial/pugz).
+
+The main focus of this fork is keeping runtime rendering and precompiled
+template rendering aligned, including support for more dynamic template
+expressions during direct rendering.
+
+This fork remains MIT-licensed. Vendored MuJS sources in `vendor/mujs` retain
+their original ISC license; see `vendor/mujs/COPYING`.
+
 ## Features
 
 - Pug syntax (tags, classes, IDs, attributes)
@@ -19,8 +31,11 @@ A Pug template engine written in Zig. Templates are parsed and rendered with dat
 Add pugz as a dependency in your `build.zig.zon`:
 
 ```bash
-zig fetch --save "git+https://github.com/ankitpatial/pugz#main"
+zig fetch --save "git+https://github.com/<your-user>/<your-fork>#main"
 ```
+
+If you want the original project instead of this fork, use
+`https://github.com/ankitpatial/pugz`.
 
 Then in your `build.zig`:
 

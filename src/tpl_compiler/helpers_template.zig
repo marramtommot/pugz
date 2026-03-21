@@ -57,6 +57,8 @@ pub fn appendValue(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, value:
             if (ptr.size == .slice and ptr.child == u8) {
                 // String slice
                 try appendEscaped(buf, allocator, value);
+            } else if (ptr.size == .one and @typeInfo(ptr.child) == .array and @typeInfo(ptr.child).array.child == u8) {
+                try appendEscaped(buf, allocator, value);
             } else {
                 // Other slices - not directly supported
                 try buf.appendSlice(allocator, "[...]");
@@ -64,6 +66,47 @@ pub fn appendValue(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, value:
         },
         else => {
             // Fallback - try to format it
+            var tmp: [128]u8 = undefined;
+            const str = std.fmt.bufPrint(&tmp, "{any}", .{value}) catch "[?]";
+            try buf.appendSlice(allocator, str);
+        },
+    }
+}
+
+/// Concatenate values into a newly allocated string.
+/// Intended for temporary values in compiled templates, typically backed by an arena.
+pub fn concat(allocator: std.mem.Allocator, parts: anytype) ![]const u8 {
+    var buf: std.ArrayList(u8) = .{};
+    defer buf.deinit(allocator);
+
+    inline for (parts) |part| {
+        try appendRawValue(&buf, allocator, part);
+    }
+
+    return buf.toOwnedSlice(allocator);
+}
+
+fn appendRawValue(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, value: anytype) !void {
+    const T = @TypeOf(value);
+    switch (@typeInfo(T)) {
+        .int, .comptime_int => try appendInt(buf, allocator, value),
+        .float, .comptime_float => try appendFloat(buf, allocator, value),
+        .bool => try buf.appendSlice(allocator, if (value) "true" else "false"),
+        .pointer => |ptr| {
+            if (ptr.size == .slice and ptr.child == u8) {
+                try buf.appendSlice(allocator, value);
+            } else if (ptr.size == .one and @typeInfo(ptr.child) == .array and @typeInfo(ptr.child).array.child == u8) {
+                try buf.appendSlice(allocator, value);
+            } else {
+                try buf.appendSlice(allocator, "[...]");
+            }
+        },
+        .optional => {
+            if (value) |inner| {
+                try appendRawValue(buf, allocator, inner);
+            }
+        },
+        else => {
             var tmp: [128]u8 = undefined;
             const str = std.fmt.bufPrint(&tmp, "{any}", .{value}) catch "[?]";
             try buf.appendSlice(allocator, str);

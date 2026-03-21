@@ -6,13 +6,17 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const pug = @import("pug.zig");
-const parser = @import("parser.zig");
-const Node = parser.Node;
-const runtime = @import("runtime.zig");
+
 const codegen = @import("codegen.zig");
 const mixin_mod = @import("mixin.zig");
 pub const MixinRegistry = mixin_mod.MixinRegistry;
+const mujs = @import("mujs_wrapper.zig");
+const parser = @import("parser.zig");
+const Node = parser.Node;
+const pug = @import("pug.zig");
+const runtime = @import("runtime.zig");
+const whitespace_sensitive_tags = runtime.whitespace_sensitive_tags;
+const doctypes = runtime.doctypes;
 
 const log = std.log.scoped(.pugz);
 
@@ -49,6 +53,8 @@ pub const RenderContext = struct {
     pretty: bool = false,
     /// Current indentation level (for pretty printing)
     indent_level: u32 = 0,
+    /// Shared JS runtime used for expressions and statements during rendering
+    js: ?*mujs.JsRuntime = null,
 
     /// Create a child context with incremented indent level
     fn indented(self: RenderContext) RenderContext {
@@ -56,6 +62,15 @@ pub const RenderContext = struct {
         child.indent_level += 1;
         return child;
     }
+};
+
+const RuntimeValue = union(enum) {
+    string: []const u8,
+    boolean: bool,
+    int: i64,
+    uint: u64,
+    float: f64,
+    none,
 };
 
 /// Render a template with data
@@ -100,8 +115,15 @@ pub fn renderAst(allocator: Allocator, ast: *Node, data: anytype) ![]const u8 {
     var output = std.ArrayList(u8){};
     errdefer output.deinit(allocator);
 
+    // Use a shared JS runtime so runtime rendering can evaluate the same
+    // expressions and statements supported by compiled templates.
+    const js_runtime = try initJsRuntime(allocator, data);
+    defer js_runtime.deinit();
+
     // Detect doctype to set terse mode
-    var ctx = RenderContext{};
+    var ctx = RenderContext{
+        .js = js_runtime,
+    };
     detectDoctype(ast, &ctx);
 
     try renderNode(allocator, &output, ast, data, &ctx);
@@ -114,6 +136,14 @@ pub const RenderOptions = struct {
     pretty: bool = false,
 };
 
+fn initJsRuntime(allocator: Allocator, data: anytype) !*mujs.JsRuntime {
+    const js_runtime = try mujs.JsRuntime.init(allocator);
+    errdefer js_runtime.deinit();
+    // Seed the runtime with the Zig data context before rendering begins.
+    try js_runtime.setGlobalsFromStruct(data);
+    return js_runtime;
+}
+
 /// Render a pre-parsed AST with data and mixin registry.
 /// Use this when templates include mixin definitions from other files.
 pub fn renderAstWithMixins(allocator: Allocator, ast: *Node, data: anytype, registry: *const MixinRegistry) ![]const u8 {
@@ -125,10 +155,14 @@ pub fn renderAstWithMixinsAndOptions(allocator: Allocator, ast: *Node, data: any
     var output = std.ArrayList(u8){};
     errdefer output.deinit(allocator);
 
+    const js_runtime = try initJsRuntime(allocator, data);
+    defer js_runtime.deinit();
+
     // Detect doctype to set terse mode
     var ctx = RenderContext{
         .mixins = registry,
         .pretty = options.pretty,
+        .js = js_runtime,
     };
     detectDoctype(ast, &ctx);
 
@@ -210,8 +244,6 @@ fn detectDoctype(node: *Node, ctx: *RenderContext) void {
 }
 
 // Tags where whitespace is significant - import from runtime (shared with codegen)
-const whitespace_sensitive_tags = runtime.whitespace_sensitive_tags;
-
 /// Write indentation (two spaces per level)
 fn writeIndent(allocator: Allocator, output: *std.ArrayList(u8), level: u32) Allocator.Error!void {
     var i: u32 = 0;
@@ -228,8 +260,9 @@ fn renderNode(allocator: Allocator, output: *std.ArrayList(u8), node: *Node, dat
             }
         },
         .Tag, .InterpolatedTag => try renderTag(allocator, output, node, data, ctx),
-        .Text => try renderText(allocator, output, node, data),
+        .Text => try renderText(allocator, output, node, data, ctx),
         .Code => try renderCode(allocator, output, node, data, ctx),
+        .Conditional => try renderConditional(allocator, output, node, data, ctx),
         .Comment => try renderComment(allocator, output, node),
         .BlockComment => try renderBlockComment(allocator, output, node, data, ctx),
         .Doctype => try renderDoctype(allocator, output, node),
@@ -283,6 +316,14 @@ fn renderTag(allocator: Allocator, output: *std.ArrayList(u8), tag: *Node, data:
             runtime.AttrValue{ .string = final_val orelse "" }
         else
             try evaluateAttrValue(allocator, final_val, data);
+        if (!attr.quoted) {
+            if (ctx.js) |js| {
+                // Unquoted attribute values may be arbitrary expressions.
+                // Evaluate them through MuJS to match compiled-template behavior.
+                try appendJsAttrValue(allocator, output, js, attr.name, final_val, ctx.terse);
+                continue;
+            }
+        }
 
         try runtime.appendAttr(allocator, output, attr.name, attr_val, true, ctx.terse);
     }
@@ -313,17 +354,29 @@ fn renderTag(allocator: Allocator, output: *std.ArrayList(u8), tag: *Node, data:
             substituteArgValue(val, bindings) orelse val
         else
             val;
-        try processInterpolation(allocator, output, final_val, false, data);
+        if (tag.text_only) {
+            try processRawInterpolation(allocator, output, final_val, data, ctx);
+        } else {
+            try processInterpolation(allocator, output, final_val, false, data, ctx);
+        }
     }
 
     // Render children with increased indent (unless whitespace-sensitive)
     if (has_children) {
-        const child_ctx = if (ctx.pretty and !is_whitespace_sensitive)
-            ctx.indented()
-        else
-            ctx.*;
-        for (tag.nodes.items) |child| {
-            try renderNode(allocator, output, child, data, &child_ctx);
+        if (tag.text_only) {
+            try output.append(allocator, '\n');
+            try renderTextOnlyChildren(allocator, output, tag, data, ctx);
+            if (!endsWithTextNewline(tag)) {
+                try output.append(allocator, '\n');
+            }
+        } else {
+            const child_ctx = if (ctx.pretty and !is_whitespace_sensitive)
+                ctx.indented()
+            else
+                ctx.*;
+            for (tag.nodes.items) |child| {
+                try renderNode(allocator, output, child, data, &child_ctx);
+            }
         }
     }
 
@@ -338,6 +391,60 @@ fn renderTag(allocator: Allocator, output: *std.ArrayList(u8), tag: *Node, data:
         try output.appendSlice(allocator, "</");
         try output.appendSlice(allocator, name);
         try output.appendSlice(allocator, ">");
+    }
+}
+
+fn endsWithTextNewline(tag: *Node) bool {
+    if (tag.nodes.items.len == 0) return false;
+    const last = tag.nodes.items[tag.nodes.items.len - 1];
+    return last.type == .Text and last.val != null and std.mem.eql(u8, last.val.?, "\n");
+}
+
+fn renderTextOnlyChildren(allocator: Allocator, output: *std.ArrayList(u8), tag: *Node, data: anytype, ctx: *const RenderContext) Allocator.Error!void {
+    var at_line_start = true;
+    for (tag.nodes.items) |child| {
+        switch (child.type) {
+            .Text => {
+                if (child.val) |val| {
+                    if (!std.mem.eql(u8, val, "\n") and at_line_start) {
+                        try appendRawIndent(allocator, output, child.column);
+                    }
+                    try processRawInterpolation(allocator, output, val, data, ctx);
+                    at_line_start = std.mem.eql(u8, val, "\n");
+                }
+            },
+            .Code => {
+                if (child.buffer) {
+                    if (child.val) |val| {
+                        if (at_line_start) {
+                            try appendRawIndent(allocator, output, child.column);
+                        }
+                        if (ctx.js) |js| {
+                            const js_value = js.evalExpression(val) catch null;
+                            if (js_value) |owned| {
+                                defer owned.deinit(allocator);
+                                try appendOwnedJsValueRaw(allocator, output, owned);
+                            }
+                        } else if (getRuntimeValue(data, val)) |value| {
+                            try appendRuntimeValueRaw(allocator, output, value);
+                        }
+                        at_line_start = false;
+                    }
+                } else {
+                    try renderCode(allocator, output, child, data, ctx);
+                    at_line_start = false;
+                }
+            },
+            else => try renderNode(allocator, output, child, data, ctx),
+        }
+    }
+}
+
+fn appendRawIndent(allocator: Allocator, output: *std.ArrayList(u8), column: usize) Allocator.Error!void {
+    if (column <= 1) return;
+    var i: usize = 1;
+    while (i < column) : (i += 1) {
+        try output.append(allocator, ' ');
     }
 }
 
@@ -384,22 +491,32 @@ fn evaluateAttrValue(allocator: Allocator, val: ?[]const u8, data: anytype) !run
         return .{ .string = v[1 .. v.len - 1] };
     }
 
+    if (parseIntegerLiteral(v)) |number| return .{ .number = number };
+
     // Expression - try to look up in data
-    if (getFieldValue(data, v)) |value| {
-        return .{ .string = value };
+    if (getRuntimeValue(data, v)) |value| {
+        return runtimeAttrValue(value);
     }
 
     // Unknown expression - return as string literal
     return .{ .string = v };
 }
 
-fn renderText(allocator: Allocator, output: *std.ArrayList(u8), text: *Node, data: anytype) Allocator.Error!void {
+fn renderText(allocator: Allocator, output: *std.ArrayList(u8), text: *Node, data: anytype, ctx: *const RenderContext) Allocator.Error!void {
     if (text.val) |val| {
-        try processInterpolation(allocator, output, val, false, data);
+        try processInterpolation(allocator, output, val, false, data, ctx);
     }
 }
 
 fn renderCode(allocator: Allocator, output: *std.ArrayList(u8), code: *Node, data: anytype, ctx: *const RenderContext) Allocator.Error!void {
+    if (!code.buffer) {
+        if (ctx.js) |js| {
+            if (code.val) |val| {
+                _ = js.exec(val) catch {};
+            }
+        }
+    }
+
     if (code.buffer) {
         if (code.val) |val| {
             // Check if it's a string literal (quoted)
@@ -418,25 +535,107 @@ fn renderCode(allocator: Allocator, output: *std.ArrayList(u8), code: *Node, dat
                     } else {
                         try output.appendSlice(allocator, value);
                     }
-                } else if (getFieldValue(data, val)) |value| {
-                    if (code.must_escape) {
-                        try runtime.appendEscaped(allocator, output, value);
-                    } else {
-                        try output.appendSlice(allocator, value);
+                } else if (ctx.js) |js| {
+                    const js_value = js.evalExpression(val) catch null;
+                    if (js_value) |owned| {
+                        defer owned.deinit(allocator);
+                        try appendOwnedJsValue(allocator, output, owned, code.must_escape);
                     }
+                } else if (getRuntimeValue(data, val)) |value| {
+                    try appendRuntimeValue(allocator, output, value, code.must_escape);
                 }
-            } else if (getFieldValue(data, val)) |value| {
-                if (code.must_escape) {
-                    try runtime.appendEscaped(allocator, output, value);
-                } else {
-                    try output.appendSlice(allocator, value);
+            } else if (ctx.js) |js| {
+                const js_value = js.evalExpression(val) catch null;
+                if (js_value) |owned| {
+                    defer owned.deinit(allocator);
+                    try appendOwnedJsValue(allocator, output, owned, code.must_escape);
                 }
+            } else if (getRuntimeValue(data, val)) |value| {
+                try appendRuntimeValue(allocator, output, value, code.must_escape);
             }
         }
     }
 
     for (code.nodes.items) |child| {
         try renderNode(allocator, output, child, data, ctx);
+    }
+}
+
+fn renderConditional(allocator: Allocator, output: *std.ArrayList(u8), cond: *Node, data: anytype, ctx: *const RenderContext) Allocator.Error!void {
+    // Prefer the shared JS runtime for conditionals so direct rendering follows
+    // the same truthiness and expression rules as compiled templates.
+    const cond_true = if (ctx.js) |js|
+        js.evalBoolean(cond.test_expr orelse "false") catch evaluateCondition(data, cond.test_expr)
+    else
+        evaluateCondition(data, cond.test_expr);
+
+    if (cond_true) {
+        if (cond.consequent) |cons| {
+            try renderNode(allocator, output, cons, data, ctx);
+        }
+        return;
+    }
+
+    if (cond.alternate) |alt| {
+        try renderNode(allocator, output, alt, data, ctx);
+    }
+}
+
+fn appendOwnedJsValue(allocator: Allocator, output: *std.ArrayList(u8), value: mujs.OwnedValue, escape_quotes: bool) Allocator.Error!void {
+    switch (value) {
+        .undefined, .null => {},
+        .boolean => |b| try output.appendSlice(allocator, if (b) "true" else "false"),
+        .number => |n| {
+            var buf: [64]u8 = undefined;
+            const str = std.fmt.bufPrint(&buf, "{d}", .{n}) catch return;
+            try output.appendSlice(allocator, str);
+        },
+        .string => |s| {
+            if (escape_quotes) {
+                try runtime.appendEscaped(allocator, output, s);
+            } else {
+                try appendTextEscaped(allocator, output, s);
+            }
+        },
+    }
+}
+
+fn appendOwnedJsValueRaw(allocator: Allocator, output: *std.ArrayList(u8), value: mujs.OwnedValue) Allocator.Error!void {
+    switch (value) {
+        .undefined, .null => {},
+        .boolean => |b| try output.appendSlice(allocator, if (b) "true" else "false"),
+        .number => |n| {
+            var buf: [64]u8 = undefined;
+            const str = std.fmt.bufPrint(&buf, "{d}", .{n}) catch return;
+            try output.appendSlice(allocator, str);
+        },
+        .string => |s| try output.appendSlice(allocator, s),
+    }
+}
+
+fn appendJsAttrValue(
+    allocator: Allocator,
+    output: *std.ArrayList(u8),
+    js: *mujs.JsRuntime,
+    key: []const u8,
+    expr: ?[]const u8,
+    terse: bool,
+) Allocator.Error!void {
+    const source = expr orelse {
+        try runtime.appendAttr(allocator, output, key, .{ .boolean = true }, true, terse);
+        return;
+    };
+
+    const value = js.evalExpression(source) catch {
+        return;
+    };
+    defer value.deinit(allocator);
+
+    switch (value) {
+        .undefined, .null => {},
+        .boolean => |b| try runtime.appendAttr(allocator, output, key, .{ .boolean = b }, true, terse),
+        .number => |n| try runtime.appendAttr(allocator, output, key, .{ .number = @intFromFloat(n) }, true, terse),
+        .string => |s| try runtime.appendAttr(allocator, output, key, .{ .string = s }, true, terse),
     }
 }
 
@@ -473,6 +672,9 @@ fn renderMixin(allocator: Allocator, output: *std.ArrayList(u8), node: *Node, da
             .mixins = ctx.mixins,
             .arg_bindings = &bindings,
             .mixin_block = call_block,
+            .pretty = ctx.pretty,
+            .indent_level = ctx.indent_level,
+            .js = ctx.js,
         };
 
         for (def.nodes.items) |child| {
@@ -575,7 +777,32 @@ fn stripQuotes(val: []const u8) []const u8 {
 fn renderEach(allocator: Allocator, output: *std.ArrayList(u8), each: *Node, data: anytype, ctx: *const RenderContext) Allocator.Error!void {
     const collection_name = each.obj orelse return;
     const item_name = each.val orelse "item";
-    _ = item_name;
+
+    if (ctx.js) |js| {
+        if (js.evalExpressionPush(collection_name)) |_| {
+            defer js.pop(1);
+
+            if (js.isArray(-1)) {
+                const len = js.arrayLength(-1);
+                if (len == 0) {
+                    if (each.alternate) |alt| try renderNode(allocator, output, alt, data, ctx);
+                    return;
+                }
+
+                for (0..len) |i| {
+                    js.pushIndex(-1, i);
+                    try js.setGlobalFromTop(item_name);
+                    if (each.key) |key_name| {
+                        try js.setGlobalNumber(key_name, i);
+                    }
+                    for (each.nodes.items) |child| {
+                        try renderNode(allocator, output, child, data, ctx);
+                    }
+                }
+                return;
+            }
+        } else |_| {}
+    }
 
     const T = @TypeOf(data);
     const info = @typeInfo(T);
@@ -763,8 +990,6 @@ fn renderBlockComment(allocator: Allocator, output: *std.ArrayList(u8), comment:
 
 // Doctype mappings
 // Import doctypes from runtime (shared with codegen)
-const doctypes = runtime.doctypes;
-
 fn renderDoctype(allocator: Allocator, output: *std.ArrayList(u8), doctype: *Node) Allocator.Error!void {
     if (doctype.val) |val| {
         if (doctypes.get(val)) |dt| {
@@ -781,7 +1006,7 @@ fn renderDoctype(allocator: Allocator, output: *std.ArrayList(u8), doctype: *Nod
 
 /// Process interpolation #{expr} in text
 /// escape_quotes: true for attribute values (escape "), false for text content
-fn processInterpolation(allocator: Allocator, output: *std.ArrayList(u8), text: []const u8, escape_quotes: bool, data: anytype) Allocator.Error!void {
+fn processInterpolation(allocator: Allocator, output: *std.ArrayList(u8), text: []const u8, escape_quotes: bool, data: anytype, ctx: *const RenderContext) Allocator.Error!void {
     var i: usize = 0;
     while (i < text.len) {
         if (i + 1 < text.len and text[i] == '#' and text[i + 1] == '{') {
@@ -794,13 +1019,14 @@ fn processInterpolation(allocator: Allocator, output: *std.ArrayList(u8), text: 
             }
             if (brace_count == 0) {
                 const expr = std.mem.trim(u8, text[i + 2 .. j - 1], " \t");
-                if (getFieldValue(data, expr)) |value| {
-                    if (escape_quotes) {
-                        try runtime.appendEscaped(allocator, output, value);
-                    } else {
-                        // Text content: escape < > & but not quotes
-                        try appendTextEscaped(allocator, output, value);
+                if (ctx.js) |js| {
+                    const js_value = js.evalExpression(expr) catch null;
+                    if (js_value) |owned| {
+                        defer owned.deinit(allocator);
+                        try appendOwnedJsValue(allocator, output, owned, escape_quotes);
                     }
+                } else if (getRuntimeValue(data, expr)) |value| {
+                    try appendRuntimeValue(allocator, output, value, escape_quotes);
                 }
                 i = j;
                 continue;
@@ -833,33 +1059,190 @@ fn processInterpolation(allocator: Allocator, output: *std.ArrayList(u8), text: 
     }
 }
 
-/// Get a field value from the data struct by name
-fn getFieldValue(data: anytype, name: []const u8) ?[]const u8 {
-    const T = @TypeOf(data);
-    const info = @typeInfo(T);
-
-    if (info != .@"struct") return null;
-
-    inline for (info.@"struct".fields) |field| {
-        if (std.mem.eql(u8, field.name, name)) {
-            const value = @field(data, field.name);
-            const ValueType = @TypeOf(value);
-
-            if (ValueType == []const u8) {
-                return value;
+fn processRawInterpolation(allocator: Allocator, output: *std.ArrayList(u8), text: []const u8, data: anytype, ctx: *const RenderContext) Allocator.Error!void {
+    var i: usize = 0;
+    while (i < text.len) {
+        if (i + 1 < text.len and text[i] == '#' and text[i + 1] == '{') {
+            var j = i + 2;
+            var brace_count: usize = 1;
+            while (j < text.len and brace_count > 0) {
+                if (text[j] == '{') brace_count += 1;
+                if (text[j] == '}') brace_count -= 1;
+                j += 1;
             }
-
-            const value_info = @typeInfo(ValueType);
-            if (value_info == .pointer) {
-                const ptr = value_info.pointer;
-                if (ptr.size == .one) {
-                    const child_info = @typeInfo(ptr.child);
-                    if (child_info == .array and child_info.array.child == u8) {
-                        return value;
+            if (brace_count == 0) {
+                const expr = std.mem.trim(u8, text[i + 2 .. j - 1], " \t");
+                if (ctx.js) |js| {
+                    const js_value = js.evalExpression(expr) catch null;
+                    if (js_value) |owned| {
+                        defer owned.deinit(allocator);
+                        try appendOwnedJsValueRaw(allocator, output, owned);
                     }
+                } else if (getRuntimeValue(data, expr)) |value| {
+                    try appendRuntimeValueRaw(allocator, output, value);
                 }
+                i = j;
+                continue;
             }
         }
+        try output.append(allocator, text[i]);
+        i += 1;
+    }
+}
+
+fn getRuntimeValue(data: anytype, path: []const u8) ?RuntimeValue {
+    const trimmed = std.mem.trim(u8, path, " \t");
+    if (trimmed.len == 0) return null;
+
+    if (std.mem.eql(u8, trimmed, "true")) return .{ .boolean = true };
+    if (std.mem.eql(u8, trimmed, "false")) return .{ .boolean = false };
+    if (std.mem.eql(u8, trimmed, "null") or std.mem.eql(u8, trimmed, "undefined")) return .none;
+    if (trimmed.len >= 2 and (trimmed[0] == '"' or trimmed[0] == '\'')) {
+        return .{ .string = trimmed[1 .. trimmed.len - 1] };
+    }
+    if (parseIntegerLiteral(trimmed)) |number| return .{ .int = number };
+    if (parseFloatLiteral(trimmed)) |number| return .{ .float = number };
+
+    return getRuntimeValueFromAny(data, trimmed);
+}
+
+fn getRuntimeValueFromAny(value: anytype, path: []const u8) ?RuntimeValue {
+    const trimmed = std.mem.trim(u8, path, " \t");
+    if (trimmed.len == 0) {
+        return toRuntimeValue(value);
+    }
+
+    const T = @TypeOf(value);
+    return switch (@typeInfo(T)) {
+        .@"struct" => {
+            const dot_index = std.mem.indexOfScalar(u8, trimmed, '.') orelse trimmed.len;
+            const head = trimmed[0..dot_index];
+            const tail = if (dot_index < trimmed.len) trimmed[dot_index + 1 ..] else "";
+
+            inline for (@typeInfo(T).@"struct".fields) |field| {
+                if (std.mem.eql(u8, field.name, head)) {
+                    return getRuntimeValueFromAny(@field(value, field.name), tail);
+                }
+            }
+            return null;
+        },
+        .optional => if (value) |inner| getRuntimeValueFromAny(inner, trimmed) else null,
+        .pointer => |ptr| blk: {
+            if (ptr.size == .one) break :blk getRuntimeValueFromAny(value.*, trimmed);
+            if (trimmed.len == 0) break :blk toRuntimeValue(value);
+            break :blk null;
+        },
+        else => if (trimmed.len == 0) toRuntimeValue(value) else null,
+    };
+}
+
+fn toRuntimeValue(value: anytype) ?RuntimeValue {
+    const T = @TypeOf(value);
+    return switch (@typeInfo(T)) {
+        .bool => .{ .boolean = value },
+        .int => |int_info| if (int_info.signedness == .signed)
+            .{ .int = @as(i64, @intCast(value)) }
+        else
+            .{ .uint = @as(u64, @intCast(value)) },
+        .comptime_int => if (value >= 0)
+            .{ .uint = @as(u64, @intCast(value)) }
+        else
+            .{ .int = @as(i64, @intCast(value)) },
+        .float, .comptime_float => .{ .float = @as(f64, @floatCast(value)) },
+        .optional => if (value) |inner| toRuntimeValue(inner) else .none,
+        .pointer => |ptr| blk: {
+            if (ptr.size == .slice and ptr.child == u8) break :blk .{ .string = value };
+            if (ptr.size == .one) {
+                const child_info = @typeInfo(ptr.child);
+                if (child_info == .array and child_info.array.child == u8) {
+                    break :blk .{ .string = value };
+                }
+                break :blk toRuntimeValue(value.*);
+            }
+            break :blk null;
+        },
+        .array => |arr| if (arr.child == u8) .{ .string = value[0..] } else null,
+        else => null,
+    };
+}
+
+fn runtimeValueTruthy(value: RuntimeValue) bool {
+    return switch (value) {
+        .none => false,
+        .boolean => |v| v,
+        .int => |v| v != 0,
+        .uint => |v| v != 0,
+        .float => |v| v != 0,
+        .string => |v| v.len > 0,
+    };
+}
+
+fn appendRuntimeValue(allocator: Allocator, output: *std.ArrayList(u8), value: RuntimeValue, escape_quotes: bool) Allocator.Error!void {
+    switch (value) {
+        .none => {},
+        .string => |str| {
+            if (escape_quotes) {
+                try runtime.appendEscaped(allocator, output, str);
+            } else {
+                try appendTextEscaped(allocator, output, str);
+            }
+        },
+        .boolean => |v| try output.appendSlice(allocator, if (v) "true" else "false"),
+        .int => |v| {
+            var buf: [32]u8 = undefined;
+            const str = std.fmt.bufPrint(&buf, "{d}", .{v}) catch return;
+            try output.appendSlice(allocator, str);
+        },
+        .uint => |v| {
+            var buf: [32]u8 = undefined;
+            const str = std.fmt.bufPrint(&buf, "{d}", .{v}) catch return;
+            try output.appendSlice(allocator, str);
+        },
+        .float => |v| {
+            var buf: [64]u8 = undefined;
+            const str = std.fmt.bufPrint(&buf, "{d}", .{v}) catch return;
+            try output.appendSlice(allocator, str);
+        },
+    }
+}
+
+fn runtimeAttrValue(value: RuntimeValue) runtime.AttrValue {
+    return switch (value) {
+        .none => .none,
+        .string => |v| .{ .string = v },
+        .boolean => |v| .{ .boolean = v },
+        .int => |v| .{ .number = v },
+        .uint => |v| if (v <= std.math.maxInt(i64))
+            .{ .number = @as(i64, @intCast(v)) }
+        else
+            .none,
+        .float => .none,
+    };
+}
+
+fn evaluateCondition(data: anytype, expr: ?[]const u8) bool {
+    const condition_expr = expr orelse return false;
+    const trimmed = std.mem.trim(u8, condition_expr, " \t");
+    if (trimmed.len == 0) return false;
+
+    if (trimmed[0] == '!') {
+        return !evaluateCondition(data, trimmed[1..]);
+    }
+
+    if (getRuntimeValue(data, trimmed)) |value| {
+        return runtimeValueTruthy(value);
+    }
+
+    return false;
+}
+
+fn parseIntegerLiteral(value: []const u8) ?i64 {
+    return std.fmt.parseInt(i64, value, 10) catch null;
+}
+
+fn parseFloatLiteral(value: []const u8) ?f64 {
+    if (std.mem.indexOfScalar(u8, value, '.')) |_| {
+        return std.fmt.parseFloat(f64, value) catch null;
     }
     return null;
 }
@@ -869,6 +1252,29 @@ fn getFieldValue(data: anytype, name: []const u8) ?[]const u8 {
 /// Uses shared appendTextEscaped from runtime.zig.
 fn appendTextEscaped(allocator: Allocator, output: *std.ArrayList(u8), str: []const u8) Allocator.Error!void {
     try runtime.appendTextEscaped(allocator, output, str);
+}
+
+fn appendRuntimeValueRaw(allocator: Allocator, output: *std.ArrayList(u8), value: RuntimeValue) Allocator.Error!void {
+    switch (value) {
+        .none => {},
+        .string => |str| try output.appendSlice(allocator, str),
+        .boolean => |v| try output.appendSlice(allocator, if (v) "true" else "false"),
+        .int => |v| {
+            var buf: [32]u8 = undefined;
+            const str = std.fmt.bufPrint(&buf, "{d}", .{v}) catch return;
+            try output.appendSlice(allocator, str);
+        },
+        .uint => |v| {
+            var buf: [32]u8 = undefined;
+            const str = std.fmt.bufPrint(&buf, "{d}", .{v}) catch return;
+            try output.appendSlice(allocator, str);
+        },
+        .float => |v| {
+            var buf: [64]u8 = undefined;
+            const str = std.fmt.bufPrint(&buf, "{d}", .{v}) catch return;
+            try output.appendSlice(allocator, str);
+        },
+    }
 }
 
 /// Check if tag is a void (self-closing) HTML element.
@@ -918,6 +1324,110 @@ test "buffered code" {
     defer allocator.free(html);
 
     try std.testing.expectEqualStrings("<p>Hello</p>", html);
+}
+
+test "buffered code renders bool and int values" {
+    const allocator = std.testing.allocator;
+
+    const html = try renderWithData(allocator, "p= count\np= visible", .{
+        .count = @as(i32, 3),
+        .visible = true,
+    });
+    defer allocator.free(html);
+
+    try std.testing.expectEqualStrings("<p>3</p><p>true</p>", html);
+}
+
+test "conditional renders at runtime with bool data" {
+    const allocator = std.testing.allocator;
+
+    const html = try renderWithData(allocator,
+        \\if showMessage
+        \\  p Hello!
+        \\else
+        \\  p Goodbye!
+    , .{ .showMessage = false });
+    defer allocator.free(html);
+
+    try std.testing.expectEqualStrings("<p>Goodbye!</p>", html);
+}
+
+test "conditional supports nested field lookup" {
+    const allocator = std.testing.allocator;
+
+    const html = try renderWithData(allocator,
+        \\if user.description
+        \\  p= user.description
+        \\else
+        \\  p missing
+    , .{ .user = .{ .description = "present" } });
+    defer allocator.free(html);
+
+    try std.testing.expectEqualStrings("<p>present</p>", html);
+}
+
+test "interpolation renders numeric values" {
+    const allocator = std.testing.allocator;
+
+    const html = try renderWithData(allocator, "p Users: #{count}", .{ .count = @as(u32, 12) });
+    defer allocator.free(html);
+
+    try std.testing.expectEqualStrings("<p>Users: 12</p>", html);
+}
+
+test "runtime JS evaluator supports comparisons in conditionals" {
+    const allocator = std.testing.allocator;
+
+    const html = try renderWithData(allocator,
+        \\if count > 0
+        \\  p positive
+        \\else
+        \\  p zero
+    , .{ .count = @as(i32, 2) });
+    defer allocator.free(html);
+
+    try std.testing.expectEqualStrings("<p>positive</p>", html);
+}
+
+test "runtime JS evaluator executes unbuffered code statements" {
+    const allocator = std.testing.allocator;
+
+    const html = try renderWithData(allocator,
+        \\- var greeting = "hello"
+        \\p= greeting.toUpperCase()
+    , .{});
+    defer allocator.free(html);
+
+    try std.testing.expectEqualStrings("<p>HELLO</p>", html);
+}
+
+test "runtime JS evaluator supports each over JS arrays" {
+    const allocator = std.testing.allocator;
+
+    const html = try renderWithData(allocator,
+        \\- var items = ["a", "b"]
+        \\each item in items
+        \\  p= item
+    , .{});
+    defer allocator.free(html);
+
+    try std.testing.expectEqualStrings("<p>a</p><p>b</p>", html);
+}
+
+test "script dot renders raw text content" {
+    const allocator = std.testing.allocator;
+
+    const html = try renderWithData(allocator,
+        \\script.
+        \\  if (a < b) console.log("<div>");
+    , .{});
+    defer allocator.free(html);
+
+    try std.testing.expectEqualStrings(
+        \\<script>
+        \\  if (a < b) console.log("<div>");
+        \\</script>
+    , html);
 }
 
 test "escape html" {

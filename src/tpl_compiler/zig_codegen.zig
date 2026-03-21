@@ -15,13 +15,14 @@
 //   }
 
 const std = @import("std");
-const parser = @import("../parser.zig");
-const runtime = @import("../runtime.zig");
-const codegen = @import("../codegen.zig");
-const template = @import("../template.zig");
 const Allocator = std.mem.Allocator;
+
+const codegen = @import("../codegen.zig");
+const parser = @import("../parser.zig");
 const Node = parser.Node;
 const NodeType = parser.NodeType;
+const runtime = @import("../runtime.zig");
+const template = @import("../template.zig");
 
 pub const ZigCodegenError = error{
     OutOfMemory,
@@ -56,6 +57,14 @@ pub const Codegen = struct {
     type_hints: std.StringHashMap(TypeInfo),
     // Current loop variable for field resolution inside each blocks
     current_loop_var: ?[]const u8 = null,
+    // Function-scoped local variables declared with unbuffered code
+    local_vars: std.StringHashMap([]const u8),
+    // Function-scoped local variables that exist only in the shared JS runtime
+    js_local_vars: std.StringHashMap(void),
+    // Whether generated code needs a temporary allocator for computed locals
+    uses_temp_allocator: bool,
+    // Whether generated code needs a shared mujs runtime for dynamic expressions/statements
+    uses_js_runtime: bool,
 
     pub fn init(allocator: Allocator) Codegen {
         return .{
@@ -66,6 +75,10 @@ pub const Codegen = struct {
             .static_buffer = .{},
             .type_hints = std.StringHashMap(TypeInfo).init(allocator),
             .current_loop_var = null,
+            .local_vars = std.StringHashMap([]const u8).init(allocator),
+            .js_local_vars = std.StringHashMap(void).init(allocator),
+            .uses_temp_allocator = false,
+            .uses_js_runtime = false,
         };
     }
 
@@ -80,6 +93,8 @@ pub const Codegen = struct {
             }
         }
         self.type_hints.deinit();
+        self.local_vars.deinit();
+        self.js_local_vars.deinit();
     }
 
     /// Generate Zig code for a template
@@ -91,6 +106,10 @@ pub const Codegen = struct {
         self.indent_level = 0;
         self.terse = true;
         self.current_loop_var = null;
+        self.local_vars.clearRetainingCapacity();
+        self.js_local_vars.clearRetainingCapacity();
+        self.uses_temp_allocator = false;
+        self.uses_js_runtime = false;
 
         // Clean up any existing type hints
         var hint_iter = self.type_hints.valueIterator();
@@ -150,16 +169,59 @@ pub const Codegen = struct {
         try self.writeIndent();
         try self.writeLine("defer buf.deinit(allocator);");
 
-        // Suppress unused parameter warning if no fields
-        if (fields.len == 0) {
-            try self.writeIndent();
-            try self.writeLine("_ = data;");
-        }
-
         try self.writeLine("");
 
+        // The generated renderer allocates these helpers only when the template
+        // needs dynamic locals or expression evaluation to match runtime rendering.
         // Generate code for AST
         try self.generateNode(ast);
+
+        if (std.mem.indexOf(u8, self.output.items, "data.") == null) {
+            const marker = "defer buf.deinit(allocator);\n";
+            if (std.mem.indexOf(u8, self.output.items, marker)) |idx| {
+                try self.output.insertSlice(self.allocator, idx + marker.len, "        _ = data;\n");
+            }
+        }
+
+        if (self.uses_temp_allocator) {
+            const marker = "defer buf.deinit(allocator);\n";
+            if (std.mem.indexOf(u8, self.output.items, marker)) |idx| {
+                var insertion: std.ArrayList(u8) = .{};
+                defer insertion.deinit(self.allocator);
+                try insertion.appendSlice(self.allocator,
+                    \\        var temp_arena = std.heap.ArenaAllocator.init(allocator);
+                    \\        defer temp_arena.deinit();
+                    \\        const temp_allocator = temp_arena.allocator();
+                    \\
+                );
+                try self.output.insertSlice(self.allocator, idx + marker.len, insertion.items);
+            }
+        }
+
+        if (self.uses_js_runtime) {
+            if (std.mem.indexOf(u8, self.output.items, "const helpers = @import(")) |helpers_idx| {
+                if (std.mem.indexOfScalarPos(u8, self.output.items, helpers_idx, '\n')) |line_end| {
+                    try self.output.insertSlice(self.allocator, line_end + 1,
+                        \\const pugz = @import("pugz");
+                        \\const mujs = pugz.mujs_wrapper;
+                        \\
+                    );
+                }
+            }
+
+            const marker = "defer buf.deinit(allocator);\n";
+            if (std.mem.indexOf(u8, self.output.items, marker)) |idx| {
+                var insertion: std.ArrayList(u8) = .{};
+                defer insertion.deinit(self.allocator);
+                try insertion.appendSlice(self.allocator,
+                    \\        var js_runtime = try mujs.JsRuntime.init(allocator);
+                    \\        defer js_runtime.deinit();
+                    \\        try js_runtime.setGlobalsFromStruct(data);
+                    \\
+                );
+                try self.output.insertSlice(self.allocator, idx + marker.len, insertion.items);
+            }
+        }
 
         // Flush any remaining static content
         try self.flushStaticBuffer();
@@ -172,6 +234,47 @@ pub const Codegen = struct {
         self.indent_level -= 1;
         try self.writeIndent();
         try self.writeLine("}");
+
+        if (self.uses_js_runtime) {
+            try self.writeLine("");
+            try self.writeLine("fn appendOwnedJsValue(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, value: mujs.OwnedValue, escape_quotes: bool) !void {");
+            self.indent_level += 1;
+            try self.writeLine("switch (value) {");
+            self.indent_level += 1;
+            try self.writeLine(".undefined, .null => {},");
+            try self.writeLine(".boolean => |b| try buf.appendSlice(allocator, if (b) \"true\" else \"false\"),");
+            try self.writeLine(".number => |n| {");
+            self.indent_level += 1;
+            try self.writeLine("var tmp: [64]u8 = undefined;");
+            try self.writeLine("const str = std.fmt.bufPrint(&tmp, \"{d}\", .{n}) catch return;");
+            try self.writeLine("try buf.appendSlice(allocator, str);");
+            self.indent_level -= 1;
+            try self.writeLine("},");
+            try self.writeLine(".string => |s| {");
+            self.indent_level += 1;
+            try self.writeLine("if (escape_quotes) {");
+            self.indent_level += 1;
+            try self.writeLine("try helpers.appendEscaped(buf, allocator, s);");
+            self.indent_level -= 1;
+            try self.writeLine("} else {");
+            self.indent_level += 1;
+            try self.writeLine("try buf.appendSlice(allocator, s);");
+            self.indent_level -= 1;
+            try self.writeLine("}");
+            self.indent_level -= 1;
+            try self.writeLine("},");
+            self.indent_level -= 1;
+            try self.writeLine("}");
+            self.indent_level -= 1;
+            try self.writeLine("}");
+
+            try self.writeLine("");
+            try self.writeLine("fn warnJsError(source: []const u8, err: anyerror) void {");
+            self.indent_level += 1;
+            try self.writeLine("std.log.warn(\"pugz generated JS fallback failed for `{s}`: {s}\", .{ source, @errorName(err) });");
+            self.indent_level -= 1;
+            try self.writeLine("}");
+        }
 
         return self.output.toOwnedSlice(self.allocator);
     }
@@ -275,26 +378,18 @@ pub const Codegen = struct {
                         try self.write(attr.name);
                         try self.writeLine("=\\\"\");");
 
-                        // Check if this is a loop variable reference or typed field
-                        const is_loop_var = self.isLoopVariableReference(val);
-                        const needs_value_helper = is_loop_var or self.hasNonStringTypeHint(val);
+                        const needs_value_helper = self.referenceNeedsValueHelper(val);
 
                         try self.writeIndent();
                         if (needs_value_helper) {
-                            // Use appendValue for typed fields (handles any type)
                             try self.write("try helpers.appendValue(&buf, allocator, ");
-                            if (is_loop_var) {
-                                try self.writeFieldReference(val);
-                            } else {
-                                try self.write("data.");
-                                try self.writeSanitizedFieldName(val);
-                            }
+                            try self.writeResolvedReference(val);
                         } else if (attr.must_escape) {
-                            try self.write("try helpers.appendEscaped(&buf, allocator, data.");
-                            try self.writeSanitizedFieldName(val);
+                            try self.write("try helpers.appendEscaped(&buf, allocator, ");
+                            try self.writeResolvedReference(val);
                         } else {
-                            try self.write("try buf.appendSlice(allocator, data.");
-                            try self.writeSanitizedFieldName(val);
+                            try self.write("try buf.appendSlice(allocator, ");
+                            try self.writeResolvedReference(val);
                         }
                         try self.writeLine(");");
 
@@ -369,45 +464,7 @@ pub const Codegen = struct {
 
                     // Output interpolated field
                     const field_name = val[start..end];
-                    try self.writeIndent();
-
-                    // Check if this is a loop variable reference (e.g., item.name)
-                    const is_loop_var = self.isLoopVariableReference(field_name);
-                    // Check if the field has a non-string type hint
-                    const needs_value_helper = is_loop_var or self.hasNonStringTypeHint(field_name);
-
-                    if (text_node.buffer) {
-                        // Escaped (default)
-                        if (needs_value_helper) {
-                            // Use appendValue for typed fields (handles any type)
-                            try self.write("try helpers.appendValue(&buf, allocator, ");
-                            if (is_loop_var) {
-                                try self.writeFieldReference(field_name);
-                            } else {
-                                try self.write("data.");
-                                try self.writeSanitizedFieldName(field_name);
-                            }
-                        } else {
-                            try self.write("try helpers.appendEscaped(&buf, allocator, data.");
-                            try self.writeSanitizedFieldName(field_name);
-                        }
-                    } else {
-                        // Unescaped (unsafe)
-                        if (needs_value_helper) {
-                            // Use appendValue for typed fields (handles any type)
-                            try self.write("try helpers.appendValue(&buf, allocator, ");
-                            if (is_loop_var) {
-                                try self.writeFieldReference(field_name);
-                            } else {
-                                try self.write("data.");
-                                try self.writeSanitizedFieldName(field_name);
-                            }
-                        } else {
-                            try self.write("try buf.appendSlice(allocator, data.");
-                            try self.writeSanitizedFieldName(field_name);
-                        }
-                    }
-                    try self.writeLine(");");
+                    try self.writeTextInterpolation(field_name, text_node.buffer);
 
                     i = end + 1;
                     last_pos = i;
@@ -430,31 +487,34 @@ pub const Codegen = struct {
         if (code_node.buffer) {
             // Flush static buffer before dynamic content
             try self.flushStaticBuffer();
+            if (self.isStaticallyCompilableExpr(val)) {
+                const needs_value_helper = self.referenceNeedsValueHelper(val);
 
-            // Check if this is a loop variable reference
-            const is_loop_var = self.isLoopVariableReference(val);
-            const needs_value_helper = is_loop_var or self.hasNonStringTypeHint(val);
-
-            try self.writeIndent();
-            if (needs_value_helper) {
-                // Use appendValue for typed fields (handles any type)
-                try self.write("try helpers.appendValue(&buf, allocator, ");
-                if (is_loop_var) {
-                    try self.writeFieldReference(val);
+                try self.writeIndent();
+                if (needs_value_helper) {
+                    try self.write("try helpers.appendValue(&buf, allocator, ");
+                    try self.writeResolvedReference(val);
+                } else if (code_node.must_escape) {
+                    try self.write("try helpers.appendEscaped(&buf, allocator, ");
+                    try self.writeResolvedReference(val);
                 } else {
-                    try self.write("data.");
-                    try self.writeSanitizedFieldName(val);
+                    try self.write("try buf.appendSlice(allocator, ");
+                    try self.writeResolvedReference(val);
                 }
-            } else if (code_node.must_escape) {
-                try self.write("try helpers.appendEscaped(&buf, allocator, data.");
-                try self.writeSanitizedFieldName(val);
+                try self.writeLine(");");
             } else {
-                try self.write("try buf.appendSlice(allocator, data.");
-                try self.writeSanitizedFieldName(val);
+                try self.writeAppendJsExpression(val, code_node.must_escape);
             }
-            try self.writeLine(");");
+        } else if (try self.generateLocalDeclaration(val)) {
+            // local declaration emitted
+        } else {
+            try self.flushStaticBuffer();
+            self.uses_js_runtime = true;
+            try self.writeIndent();
+            try self.write("_ = js_runtime.exec(");
+            try self.writeZigStringLiteral(std.mem.trim(u8, val, " \t\r\n;"));
+            try self.writeLine(") catch {};");
         }
-        // Unbuffered code is not supported in static compilation
     }
 
     fn generateComment(self: *Codegen, comment_node: *Node) !void {
@@ -538,8 +598,8 @@ pub const Codegen = struct {
 
         // Generate if statement
         try self.writeIndent();
-        try self.write("if (helpers.isTruthy(data.");
-        try self.writeSanitizedFieldName(field_name);
+        try self.write("if (helpers.isTruthy(");
+        try self.writeResolvedReference(field_name);
         try self.writeLine(")) {");
         self.indent_level += 1;
 
@@ -558,10 +618,10 @@ pub const Codegen = struct {
             try self.writeIndent();
             if (alt.type == .Conditional) {
                 // else if
-                try self.write("} else if (helpers.isTruthy(data.");
+                try self.write("} else if (helpers.isTruthy(");
                 const alt_test = alt.test_expr orelse return error.InvalidNode;
                 const alt_field = std.mem.trim(u8, alt_test, " \t");
-                try self.write(alt_field);
+                try self.writeResolvedReference(alt_field);
                 try self.writeLine(")) {");
                 self.indent_level += 1;
 
@@ -682,22 +742,26 @@ pub const Codegen = struct {
     fn writeSanitizedFieldName(self: *Codegen, field_name: []const u8) !void {
         if (std.mem.indexOf(u8, field_name, ".")) |dot_idx| {
             const base = field_name[0..dot_idx];
-            if (self.type_hints.get(base)) |info| {
-                if (info.import_type != null) {
-                    // Preserve dots as real Zig field access
-                    try self.write(base);
-                    if (info.is_optional) {
-                        try self.write(".?");
-                    }
-                    try self.write(field_name[dot_idx..]);
-                    return;
+            if (self.shouldPreserveDottedField(base)) {
+                const info = self.type_hints.get(base).?;
+                // Preserve dots as real Zig field access
+                try self.write(base);
+                if (info.is_optional) {
+                    try self.write(".?");
                 }
+                try self.write(field_name[dot_idx..]);
+                return;
             }
         }
         // Default: replace dots with underscores
         for (field_name) |c| {
             try self.output.append(self.allocator, if (c == '.') '_' else c);
         }
+    }
+
+    fn shouldPreserveDottedField(self: *Codegen, base: []const u8) bool {
+        const info = self.type_hints.get(base) orelse return false;
+        return info.import_type != null or info.struct_fields != null;
     }
 
     /// Check if field_name is a loop variable reference (e.g., "item" or "item.name" when current_loop_var is "item")
@@ -713,6 +777,24 @@ pub const Codegen = struct {
             return true;
         }
         return false;
+    }
+
+    fn localVarBase(self: *Codegen, field_name: []const u8) ?[]const u8 {
+        if (self.local_vars.contains(field_name)) return field_name;
+        if (std.mem.indexOf(u8, field_name, ".")) |dot_idx| {
+            const base = field_name[0..dot_idx];
+            if (self.local_vars.contains(base)) return base;
+        }
+        return null;
+    }
+
+    fn jsLocalVarBase(self: *Codegen, field_name: []const u8) ?[]const u8 {
+        if (self.js_local_vars.contains(field_name)) return field_name;
+        if (std.mem.indexOf(u8, field_name, ".")) |dot_idx| {
+            const base = field_name[0..dot_idx];
+            if (self.js_local_vars.contains(base)) return base;
+        }
+        return null;
     }
 
     /// Check if a field has a non-string type hint (requires helpers.appendValue)
@@ -745,98 +827,392 @@ pub const Codegen = struct {
         return false;
     }
 
-    /// Write a field reference, handling loop variables (item.name -> item.name) vs data fields (field -> data.field)
-    fn writeFieldReference(self: *Codegen, field_name: []const u8) !void {
-        // For loop variable references, write directly (e.g., "item.name")
-        try self.write(field_name);
+    fn writeResolvedReference(self: *Codegen, field_name: []const u8) !void {
+        if (self.isLoopVariableReference(field_name)) {
+            try self.write(field_name);
+            return;
+        }
+        if (self.localVarBase(field_name) != null) {
+            try self.write(field_name);
+            return;
+        }
+        try self.write("data.");
+        try self.writeSanitizedFieldName(field_name);
     }
 
-    /// Write type information to output (generates Zig type syntax with default value)
+    fn referenceNeedsValueHelper(self: *Codegen, field_name: []const u8) bool {
+        if (self.isLoopVariableReference(field_name)) return true;
+        if (self.localVarBase(field_name)) |base| {
+            const expr = self.local_vars.get(base).?;
+            return self.expressionNeedsValueHelper(expr, if (base.len == field_name.len) "" else field_name[base.len + 1 ..]);
+        }
+        return self.hasNonStringTypeHint(field_name);
+    }
+
+    fn expressionNeedsValueHelper(self: *Codegen, expr: []const u8, path: []const u8) bool {
+        const kind = self.inferExpressionKind(expr, path);
+        return kind != .string;
+    }
+
+    const ExprKind = enum {
+        string,
+        bool,
+        number,
+        object,
+        array,
+        unknown,
+    };
+
+    fn inferExpressionKind(self: *Codegen, expr: []const u8, path: []const u8) ExprKind {
+        const trimmed = std.mem.trim(u8, expr, " \t\r\n;");
+        if (trimmed.len == 0) return .unknown;
+
+        if (path.len != 0) {
+            if (parseObjectFieldExpr(trimmed, path)) |field_expr| {
+                return self.inferExpressionKind(field_expr, "");
+            }
+            return .unknown;
+        }
+
+        if (isQuotedString(trimmed)) return .string;
+        if (std.mem.eql(u8, trimmed, "true") or std.mem.eql(u8, trimmed, "false")) return .bool;
+        if (isNumberLiteral(trimmed)) return .number;
+        const parts = splitTopLevel(self.allocator, trimmed, '+') catch return .unknown;
+        defer freePartsAllocator(self.allocator, parts);
+        if (parts.len > 1) return .string;
+        if (isArrayLiteral(trimmed)) return .array;
+        if (isObjectLiteral(trimmed)) return .object;
+        if (self.isDataFieldReference(trimmed)) {
+            if (self.localVarBase(trimmed)) |base| {
+                const local_expr = self.local_vars.get(base).?;
+                const subpath = if (base.len == trimmed.len) "" else trimmed[base.len + 1 ..];
+                if (subpath.len != 0) {
+                    const field_expr = parseObjectFieldExpr(local_expr, subpath) orelse return .unknown;
+                    return self.inferExpressionKind(field_expr, "");
+                }
+                return self.inferExpressionKind(local_expr, "");
+            }
+            if (self.hasNonStringTypeHint(trimmed)) return .unknown;
+            return .string;
+        }
+        return .unknown;
+    }
+
+    fn generateLocalDeclaration(self: *Codegen, stmt: []const u8) !bool {
+        const decl = parseLocalDeclaration(stmt) orelse return false;
+        if (!self.isStaticallyCompilableExpr(decl.expr)) {
+            try self.flushStaticBuffer();
+            self.uses_js_runtime = true;
+            try self.writeIndent();
+            try self.write("js_runtime.exec(");
+            try self.writeZigStringLiteral(std.mem.trim(u8, stmt, " \t\r\n;"));
+            try self.write(") catch |err| warnJsError(");
+            try self.writeZigStringLiteral(std.mem.trim(u8, stmt, " \t\r\n;"));
+            try self.writeLine(", err);");
+            try self.js_local_vars.put(decl.name, {});
+            return true;
+        }
+        try self.flushStaticBuffer();
+        try self.writeIndent();
+        try self.write("const ");
+        try self.write(decl.name);
+        try self.write(" = ");
+        try self.writeExpression(decl.expr);
+        try self.writeLine(";");
+        try self.local_vars.put(decl.name, decl.expr);
+        return true;
+    }
+
+    fn writeExpression(self: *Codegen, expr: []const u8) !void {
+        const trimmed = std.mem.trim(u8, expr, " \t\r\n;");
+
+        if (isQuotedString(trimmed)) {
+            try self.writeJsStringAsZig(trimmed);
+            return;
+        }
+        if (std.mem.eql(u8, trimmed, "true") or std.mem.eql(u8, trimmed, "false") or isNumberLiteral(trimmed)) {
+            try self.write(trimmed);
+            return;
+        }
+        const concat_parts = try splitTopLevel(self.allocator, trimmed, '+');
+        defer self.freeParts(concat_parts);
+        if (concat_parts.len > 1) {
+            self.uses_temp_allocator = true;
+            try self.write("try helpers.concat(temp_allocator, .{ ");
+            for (concat_parts, 0..) |part, idx| {
+                if (idx != 0) try self.write(", ");
+                try self.writeExpression(part);
+            }
+            try self.write(" })");
+            return;
+        }
+        if (try parseObjectLiteral(self.allocator, trimmed)) |fields| {
+            defer freeObjectFields(self.allocator, fields);
+            try self.write(".{ ");
+            for (fields, 0..) |field, idx| {
+                if (idx != 0) try self.write(", ");
+                try self.write(".");
+                try self.write(field.name);
+                try self.write(" = ");
+                try self.writeExpression(field.expr);
+            }
+            try self.write(" }");
+            return;
+        }
+        if (try parseArrayLiteral(self.allocator, trimmed)) |items| {
+            defer self.freeParts(items);
+            try self.write("&.{ ");
+            for (items, 0..) |item, idx| {
+                if (idx != 0) try self.write(", ");
+                try self.writeExpression(item);
+            }
+            try self.write(" }");
+            return;
+        }
+        try self.writeResolvedReference(trimmed);
+    }
+
+    fn writeTextInterpolation(self: *Codegen, expr: []const u8, escaped: bool) !void {
+        try self.flushStaticBuffer();
+        if (self.isStaticallyCompilableExpr(expr)) {
+            try self.writeIndent();
+            const needs_value_helper = self.referenceNeedsValueHelper(expr);
+            if (escaped) {
+                if (needs_value_helper) {
+                    try self.write("try helpers.appendValue(&buf, allocator, ");
+                    try self.writeResolvedReference(expr);
+                } else {
+                    try self.write("try helpers.appendEscaped(&buf, allocator, ");
+                    try self.writeResolvedReference(expr);
+                }
+            } else {
+                if (needs_value_helper) {
+                    try self.write("try helpers.appendValue(&buf, allocator, ");
+                    try self.writeResolvedReference(expr);
+                } else {
+                    try self.write("try buf.appendSlice(allocator, ");
+                    try self.writeResolvedReference(expr);
+                }
+            }
+            try self.writeLine(");");
+            return;
+        }
+        try self.writeAppendJsExpression(expr, escaped);
+    }
+
+    fn writeAppendJsExpression(self: *Codegen, expr: []const u8, escaped: bool) !void {
+        self.uses_js_runtime = true;
+        try self.writeIndent();
+        try self.write("const js_value = js_runtime.evalExpression(");
+        try self.writeZigStringLiteral(std.mem.trim(u8, expr, " \t\r\n;"));
+        try self.write(") catch |err| blk: { warnJsError(");
+        try self.writeZigStringLiteral(std.mem.trim(u8, expr, " \t\r\n;"));
+        try self.writeLine(", err); break :blk null; };");
+        try self.writeIndent();
+        try self.writeLine("if (js_value) |owned| {");
+        self.indent_level += 1;
+        try self.writeIndent();
+        try self.writeLine("defer owned.deinit(allocator);");
+        try self.writeIndent();
+        try self.write("try appendOwnedJsValue(&buf, allocator, owned, ");
+        try self.write(if (escaped) "true" else "false");
+        try self.writeLine(");");
+        self.indent_level -= 1;
+        try self.writeIndent();
+        try self.writeLine("}");
+    }
+
+    fn writeZigStringLiteral(self: *Codegen, val: []const u8) !void {
+        try self.write("\"");
+        for (val) |c| {
+            switch (c) {
+                '"' => try self.write("\\\""),
+                '\\' => try self.write("\\\\"),
+                '\n' => try self.write("\\n"),
+                '\r' => try self.write("\\r"),
+                '\t' => try self.write("\\t"),
+                else => try self.output.append(self.allocator, c),
+            }
+        }
+        try self.write("\"");
+    }
+
+    fn isStaticallyCompilableExpr(self: *Codegen, expr: []const u8) bool {
+        const trimmed = std.mem.trim(u8, expr, " \t\r\n;");
+        if (trimmed.len == 0) return false;
+        if (self.jsLocalVarBase(trimmed) != null) return false;
+        if (isQuotedString(trimmed)) return true;
+        if (std.mem.eql(u8, trimmed, "true") or std.mem.eql(u8, trimmed, "false")) return true;
+        if (isNumberLiteral(trimmed)) return true;
+        if (self.isDataFieldReference(trimmed)) {
+            return self.jsLocalVarBase(trimmed) == null;
+        }
+        const concat_parts = splitTopLevel(self.allocator, trimmed, '+') catch return false;
+        defer freePartsAllocator(self.allocator, concat_parts);
+        if (concat_parts.len > 1) {
+            for (concat_parts) |part| {
+                if (!self.isStaticallyCompilableExpr(part)) return false;
+            }
+            return true;
+        }
+        if (parseObjectLiteral(self.allocator, trimmed) catch null) |fields| {
+            defer freeObjectFields(self.allocator, fields);
+            for (fields) |field| {
+                if (!self.isStaticallyCompilableExpr(field.expr)) return false;
+            }
+            return true;
+        }
+        if (parseArrayLiteral(self.allocator, trimmed) catch null) |items| {
+            defer freePartsAllocator(self.allocator, items);
+            for (items) |item| {
+                if (!self.isStaticallyCompilableExpr(item)) return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    fn writeJsStringAsZig(self: *Codegen, js_literal: []const u8) !void {
+        try self.write("\"");
+        for (js_literal[1 .. js_literal.len - 1]) |c| {
+            switch (c) {
+                '"' => try self.write("\\\""),
+                '\\' => try self.write("\\\\"),
+                '\n' => try self.write("\\n"),
+                '\r' => try self.write("\\r"),
+                '\t' => try self.write("\\t"),
+                else => try self.output.append(self.allocator, c),
+            }
+        }
+        try self.write("\"");
+    }
+
+    fn freeParts(self: *Codegen, parts: [][]const u8) void {
+        freePartsAllocator(self.allocator, parts);
+    }
+
+    /// Write type information to output (generates Zig type syntax with a valid default value)
     fn writeTypeInfo(self: *Codegen, type_info: TypeInfo) !void {
-        // Handle @import(...) type expressions (verbatim Zig types)
+        try self.writeTypeSyntax(type_info);
+        if (self.hasTopLevelDefault(type_info)) {
+            try self.write(" = ");
+            try self.writeTypeDefaultValue(type_info);
+        }
+    }
+
+    fn writeTypeSyntax(self: *Codegen, type_info: TypeInfo) !void {
+        if (type_info.is_optional) {
+            try self.write("?");
+        }
+        if (type_info.is_array) {
+            try self.write("[]const ");
+        }
+
         if (type_info.import_type) |import_expr| {
-            if (type_info.is_array) {
-                try self.write("[]const ");
-            }
-            if (type_info.is_optional) {
-                try self.write("?");
-            }
             try self.write(import_expr);
-            if (type_info.is_optional) {
-                try self.write(" = null");
-            } else if (type_info.is_array) {
-                try self.write(" = &.{}");
+            return;
+        }
+
+        if (type_info.struct_fields) |struct_fields| {
+            try self.write("struct { ");
+            var iter = struct_fields.iterator();
+            var first = true;
+            while (iter.next()) |entry| {
+                if (!first) {
+                    try self.write(", ");
+                }
+                first = false;
+                try self.write(entry.key_ptr.*);
+                try self.write(": ");
+                try self.write(entry.value_ptr.*);
             }
+            try self.write(" }");
+            return;
+        }
+
+        if (type_info.primitive_type) |prim| {
+            try self.write(prim);
+            return;
+        }
+
+        try self.write("[]const u8");
+    }
+
+    fn writeTypeDefaultValue(self: *Codegen, type_info: TypeInfo) !void {
+        if (type_info.is_optional) {
+            try self.write("null");
             return;
         }
 
         if (type_info.is_array) {
-            // Array type: []const struct { ... } = &.{}
-            if (type_info.struct_fields) |struct_fields| {
-                try self.write("[]const struct { ");
-                var iter = struct_fields.iterator();
-                var first = true;
-                while (iter.next()) |entry| {
-                    if (!first) {
-                        try self.write(", ");
-                    }
-                    first = false;
-                    try self.write(entry.key_ptr.*);
-                    try self.write(": ");
-                    try self.write(entry.value_ptr.*);
-                }
-                try self.write(" } = &.{}");
-            } else if (type_info.primitive_type) |prim| {
-                // Array of primitives: []const u8, []i32, etc.
-                try self.write("[]const ");
-                try self.write(prim);
-                try self.write(" = &.{}");
-            } else {
-                // Fallback: array of strings
-                try self.write("[]const []const u8 = &.{}");
-            }
-        } else {
-            // Non-array type
-            if (type_info.struct_fields) |struct_fields| {
-                // Anonymous struct
-                try self.write("struct { ");
-                var iter = struct_fields.iterator();
-                var first = true;
-                while (iter.next()) |entry| {
-                    if (!first) {
-                        try self.write(", ");
-                    }
-                    first = false;
-                    try self.write(entry.key_ptr.*);
-                    try self.write(": ");
-                    try self.write(entry.value_ptr.*);
-                }
-                try self.write(" } = .{}");
-            } else if (type_info.primitive_type) |prim| {
-                // Primitive type with appropriate default
-                if (type_info.is_optional) {
-                    try self.write("?");
-                    try self.write(prim);
-                    try self.write(" = null");
-                } else {
-                    try self.write(prim);
-                    if (std.mem.eql(u8, prim, "[]const u8")) {
-                        try self.write(" = \"\"");
-                    } else if (std.mem.eql(u8, prim, "bool")) {
-                        try self.write(" = false");
-                    } else if (std.mem.startsWith(u8, prim, "i") or std.mem.startsWith(u8, prim, "u")) {
-                        try self.write(" = 0");
-                    } else if (std.mem.startsWith(u8, prim, "f")) {
-                        try self.write(" = 0.0");
-                    } else {
-                        // Unknown type, no default
-                    }
-                }
-            } else {
-                // Fallback: string
-                try self.write("[]const u8 = \"\"");
-            }
+            try self.write("&.{}");
+            return;
         }
+
+        if (type_info.struct_fields) |struct_fields| {
+            try self.write(".{ ");
+            var iter = struct_fields.iterator();
+            var first = true;
+            while (iter.next()) |entry| {
+                var field_type = try parseTypeHintSpec(self.allocator, entry.value_ptr.*);
+                defer field_type.deinit(self.allocator);
+
+                if (!first) {
+                    try self.write(", ");
+                }
+                first = false;
+                try self.write(".");
+                try self.write(entry.key_ptr.*);
+                try self.write(" = ");
+                try self.writeTypeDefaultValue(field_type);
+            }
+            try self.write(" }");
+            return;
+        }
+
+        if (type_info.import_type != null) {
+            try self.write("undefined");
+            return;
+        }
+
+        if (type_info.primitive_type) |prim| {
+            if (std.mem.eql(u8, prim, "[]const u8")) {
+                try self.write("\"\"");
+            } else if (std.mem.eql(u8, prim, "bool")) {
+                try self.write("false");
+            } else if (std.mem.startsWith(u8, prim, "i") or std.mem.startsWith(u8, prim, "u")) {
+                try self.write("0");
+            } else if (std.mem.startsWith(u8, prim, "f")) {
+                try self.write("0.0");
+            } else {
+                try self.write("undefined");
+            }
+            return;
+        }
+
+        try self.write("\"\"");
+    }
+
+    fn hasTopLevelDefault(self: *Codegen, type_info: TypeInfo) bool {
+        _ = self;
+
+        if (type_info.is_optional or type_info.is_array or type_info.struct_fields != null) {
+            return true;
+        }
+
+        if (type_info.import_type != null) {
+            return false;
+        }
+
+        if (type_info.primitive_type) |prim| {
+            return std.mem.eql(u8, prim, "[]const u8") or
+                std.mem.eql(u8, prim, "bool") or
+                std.mem.startsWith(u8, prim, "i") or
+                std.mem.startsWith(u8, prim, "u") or
+                std.mem.startsWith(u8, prim, "f");
+        }
+
+        return true;
     }
 
     /// Check if value is a data field reference (simple identifier, may contain dots)
@@ -873,15 +1249,25 @@ pub fn extractFieldNames(allocator: Allocator, ast: *Node) ![][]const u8 {
 
     var loop_vars = std.StringHashMap(void).init(allocator);
     defer loop_vars.deinit();
+    var local_vars = std.StringHashMap(void).init(allocator);
+    defer local_vars.deinit();
 
-    try extractFieldNamesRecursive(ast, &fields, &loop_vars);
+    try extractFieldNamesRecursive(allocator, ast, &fields, &loop_vars, &local_vars);
 
     // Collect type hints to identify @import-typed fields
     var type_hints = std.StringHashMap(TypeInfo).init(allocator);
-    defer type_hints.deinit();
+    defer {
+        var hint_iter = type_hints.valueIterator();
+        while (hint_iter.next()) |info| {
+            if (info.struct_fields) |*fields_map| {
+                fields_map.deinit();
+            }
+        }
+        type_hints.deinit();
+    }
     try collectTypeHints(allocator, ast, &type_hints);
 
-    // Convert to sorted slice, collapsing dotted fields whose base has an @import type
+    // Convert to sorted slice, collapsing dotted fields whose base has a typed struct/import field
     var result: std.ArrayList([]const u8) = .{};
     errdefer {
         for (result.items) |item| allocator.free(item);
@@ -894,11 +1280,11 @@ pub fn extractFieldNames(allocator: Allocator, ast: *Node) ![][]const u8 {
 
     var iter = fields.keyIterator();
     while (iter.next()) |key| {
-        // For dotted fields (e.g., "user.name"), check if base has an @import type
+        // For dotted fields (e.g., "user.name"), check if base has a typed struct/import field
         if (std.mem.indexOf(u8, key.*, ".")) |dot_idx| {
             const base = key.*[0..dot_idx];
             if (type_hints.get(base)) |info| {
-                if (info.import_type != null) {
+                if (info.import_type != null or info.struct_fields != null) {
                     // Collapse to base name — skip if already added
                     if (seen.contains(base)) continue;
                     try seen.put(base, {});
@@ -937,7 +1323,13 @@ pub fn extractFieldNames(allocator: Allocator, ast: *Node) ![][]const u8 {
     return slice;
 }
 
-fn extractFieldNamesRecursive(node: *Node, fields: *std.StringHashMap(void), loop_vars: *std.StringHashMap(void)) !void {
+fn extractFieldNamesRecursive(
+    allocator: Allocator,
+    node: *Node,
+    fields: *std.StringHashMap(void),
+    loop_vars: *std.StringHashMap(void),
+    local_vars: *std.StringHashMap(void),
+) !void {
     // Skip mixin DEFINITIONS - they contain parameter references that shouldn't
     // be extracted as data fields. Only expanded mixin CALLS should be processed.
     if (node.type == .Mixin and !node.call) {
@@ -967,7 +1359,7 @@ fn extractFieldNamesRecursive(node: *Node, fields: *std.StringHashMap(void), loo
 
         // Recurse into loop body
         for (node.nodes.items) |child| {
-            try extractFieldNamesRecursive(child, fields, loop_vars);
+            try extractFieldNamesRecursive(allocator, child, fields, loop_vars, local_vars);
         }
 
         // Remove loop variable after processing (for nested loops with same var name)
@@ -978,6 +1370,15 @@ fn extractFieldNamesRecursive(node: *Node, fields: *std.StringHashMap(void), loo
     // Extract from text interpolations: #{field}
     if (node.type == .Text or node.type == .Code) {
         if (node.val) |val| {
+            if (node.type == .Code and !node.buffer) {
+                if (parseLocalDeclaration(val)) |decl| {
+                    // Template locals belong to generated function scope, not to
+                    // the input Data struct, so track them separately here.
+                    try extractExpressionFieldNames(allocator, decl.expr, fields, loop_vars, local_vars);
+                    try local_vars.put(decl.name, {});
+                }
+            }
+
             // Parse #{field} interpolations
             var i: usize = 0;
             while (i < val.len) {
@@ -987,11 +1388,8 @@ fn extractFieldNamesRecursive(node: *Node, fields: *std.StringHashMap(void), loo
                     while (end < val.len and val[end] != '}') : (end += 1) {}
 
                     if (end < val.len) {
-                        const field_name = val[start..end];
-                        // Skip if it's a loop variable reference
-                        if (!isLoopVarReference(field_name, loop_vars)) {
-                            try fields.put(field_name, {});
-                        }
+                        const expr = val[start..end];
+                        try extractExpressionFieldNames(allocator, expr, fields, loop_vars, local_vars);
                         i = end + 1;
                         continue;
                     }
@@ -1002,7 +1400,7 @@ fn extractFieldNamesRecursive(node: *Node, fields: *std.StringHashMap(void), loo
             // For Code nodes with buffer=true, the val itself is a field reference
             if (node.type == .Code and node.buffer) {
                 // Skip if it's a loop variable reference
-                if (!isLoopVarReference(val, loop_vars)) {
+                if (!isLoopVarReference(val, loop_vars) and !isLocalVarReference(val, local_vars)) {
                     try fields.put(val, {});
                 }
             }
@@ -1030,7 +1428,7 @@ fn extractFieldNamesRecursive(node: *Node, fields: *std.StringHashMap(void), loo
                         }
                     }
                     // Skip if it's a loop variable reference
-                    if (is_identifier and !isLoopVarReference(val, loop_vars)) {
+                    if (is_identifier and !isLoopVarReference(val, loop_vars) and !isLocalVarReference(val, local_vars)) {
                         try fields.put(val, {});
                     }
                 }
@@ -1059,7 +1457,7 @@ fn extractFieldNamesRecursive(node: *Node, fields: *std.StringHashMap(void), loo
                     }
                 }
                 // Skip if it's a loop variable reference
-                if (is_identifier and !isLoopVarReference(field_name, loop_vars)) {
+                if (is_identifier and !isLoopVarReference(field_name, loop_vars) and !isLocalVarReference(field_name, local_vars)) {
                     try fields.put(field_name, {});
                 }
             }
@@ -1067,16 +1465,16 @@ fn extractFieldNamesRecursive(node: *Node, fields: *std.StringHashMap(void), loo
 
         // Recurse into consequent and alternate
         if (node.consequent) |cons| {
-            try extractFieldNamesRecursive(cons, fields, loop_vars);
+            try extractFieldNamesRecursive(allocator, cons, fields, loop_vars, local_vars);
         }
         if (node.alternate) |alt| {
-            try extractFieldNamesRecursive(alt, fields, loop_vars);
+            try extractFieldNamesRecursive(allocator, alt, fields, loop_vars, local_vars);
         }
     }
 
     // Recurse into children
     for (node.nodes.items) |child| {
-        try extractFieldNamesRecursive(child, fields, loop_vars);
+        try extractFieldNamesRecursive(allocator, child, fields, loop_vars, local_vars);
     }
 }
 
@@ -1092,6 +1490,282 @@ fn isLoopVarReference(field_name: []const u8, loop_vars: *std.StringHashMap(void
     }
 
     return false;
+}
+
+fn isLocalVarReference(field_name: []const u8, local_vars: *std.StringHashMap(void)) bool {
+    if (local_vars.contains(field_name)) return true;
+    if (std.mem.indexOf(u8, field_name, ".")) |dot_idx| {
+        return local_vars.contains(field_name[0..dot_idx]);
+    }
+    return false;
+}
+
+const LocalDeclaration = struct {
+    name: []const u8,
+    expr: []const u8,
+};
+
+const ObjectField = struct {
+    name: []const u8,
+    expr: []const u8,
+};
+
+fn parseLocalDeclaration(stmt: []const u8) ?LocalDeclaration {
+    const trimmed = std.mem.trim(u8, stmt, " \t\r\n;");
+    const prefixes = [_][]const u8{ "var ", "let ", "const " };
+    var rest_opt: ?[]const u8 = null;
+    for (prefixes) |prefix| {
+        if (std.mem.startsWith(u8, trimmed, prefix)) {
+            rest_opt = trimmed[prefix.len..];
+            break;
+        }
+    }
+    const rest = rest_opt orelse return null;
+    const eq_idx = std.mem.indexOfScalar(u8, rest, '=') orelse return null;
+    const name = std.mem.trim(u8, rest[0..eq_idx], " \t");
+    if (name.len == 0 or !isSimpleIdentifier(name)) return null;
+    const expr = std.mem.trim(u8, rest[eq_idx + 1 ..], " \t");
+    if (expr.len == 0) return null;
+    return .{ .name = name, .expr = expr };
+}
+
+fn isSimpleIdentifier(name: []const u8) bool {
+    for (name, 0..) |c, idx| {
+        if (idx == 0) {
+            if (!std.ascii.isAlphabetic(c) and c != '_') return false;
+        } else {
+            if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+        }
+    }
+    return true;
+}
+
+fn isQuotedString(expr: []const u8) bool {
+    return expr.len >= 2 and ((expr[0] == '"' and expr[expr.len - 1] == '"') or (expr[0] == '\'' and expr[expr.len - 1] == '\''));
+}
+
+fn isNumberLiteral(expr: []const u8) bool {
+    if (expr.len == 0) return false;
+    var has_digit = false;
+    for (expr, 0..) |c, idx| {
+        switch (c) {
+            '0'...'9' => has_digit = true,
+            '.', '-', '+' => {
+                if (idx != 0 and c != '.') return false;
+            },
+            else => return false,
+        }
+    }
+    return has_digit;
+}
+
+fn isObjectLiteral(expr: []const u8) bool {
+    return expr.len >= 2 and expr[0] == '{' and expr[expr.len - 1] == '}';
+}
+
+fn isArrayLiteral(expr: []const u8) bool {
+    return expr.len >= 2 and expr[0] == '[' and expr[expr.len - 1] == ']';
+}
+
+fn splitTopLevel(allocator: Allocator, expr: []const u8, delimiter: u8) ![][]const u8 {
+    var parts: std.ArrayList([]const u8) = .{};
+    errdefer parts.deinit(allocator);
+
+    var depth_brace: usize = 0;
+    var depth_bracket: usize = 0;
+    var depth_paren: usize = 0;
+    var quote: ?u8 = null;
+    var start: usize = 0;
+
+    for (expr, 0..) |c, idx| {
+        if (quote) |q| {
+            if (c == q and (idx == 0 or expr[idx - 1] != '\\')) quote = null;
+            continue;
+        }
+        switch (c) {
+            '\'', '"' => quote = c,
+            '{' => depth_brace += 1,
+            '}' => depth_brace -= 1,
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket -= 1,
+            '(' => depth_paren += 1,
+            ')' => depth_paren -= 1,
+            else => {},
+        }
+        if (c == delimiter and depth_brace == 0 and depth_bracket == 0 and depth_paren == 0 and quote == null) {
+            try parts.append(allocator, std.mem.trim(u8, expr[start..idx], " \t"));
+            start = idx + 1;
+        }
+    }
+
+    try parts.append(allocator, std.mem.trim(u8, expr[start..], " \t"));
+    return parts.toOwnedSlice(allocator);
+}
+
+fn parseObjectLiteral(allocator: Allocator, expr: []const u8) !?[]ObjectField {
+    if (!isObjectLiteral(expr)) return null;
+    const inner = std.mem.trim(u8, expr[1 .. expr.len - 1], " \t");
+    if (inner.len == 0) return try allocator.alloc(ObjectField, 0);
+
+    const parts = try splitTopLevel(allocator, inner, ',');
+    defer {
+        allocator.free(parts);
+    }
+
+    var fields: std.ArrayList(ObjectField) = .{};
+    errdefer {
+        for (fields.items) |field| {
+            allocator.free(field.name);
+            allocator.free(field.expr);
+        }
+        fields.deinit(allocator);
+    }
+
+    for (parts) |part| {
+        const colon_idx = std.mem.indexOfScalar(u8, part, ':') orelse return null;
+        const raw_name = std.mem.trim(u8, part[0..colon_idx], " \t");
+        const raw_expr = std.mem.trim(u8, part[colon_idx + 1 ..], " \t");
+        if (!isSimpleIdentifier(raw_name) or raw_expr.len == 0) return null;
+        try fields.append(allocator, .{
+            .name = raw_name,
+            .expr = raw_expr,
+        });
+    }
+
+    return try fields.toOwnedSlice(allocator);
+}
+
+fn parseArrayLiteral(allocator: Allocator, expr: []const u8) !?[][]const u8 {
+    if (!isArrayLiteral(expr)) return null;
+    const inner = std.mem.trim(u8, expr[1 .. expr.len - 1], " \t");
+    if (inner.len == 0) return try allocator.alloc([]const u8, 0);
+    return try splitTopLevel(allocator, inner, ',');
+}
+
+fn freeObjectFields(allocator: Allocator, fields: []ObjectField) void {
+    allocator.free(fields);
+}
+
+fn parseObjectFieldExpr(expr: []const u8, path: []const u8) ?[]const u8 {
+    if (!isObjectLiteral(expr)) return null;
+    var current_expr = expr;
+    var remaining = path;
+
+    while (remaining.len > 0) {
+        const dot_idx = std.mem.indexOfScalar(u8, remaining, '.') orelse remaining.len;
+        const field_name = remaining[0..dot_idx];
+        current_expr = findObjectFieldExpr(current_expr, field_name) orelse return null;
+        remaining = if (dot_idx == remaining.len) "" else remaining[dot_idx + 1 ..];
+    }
+
+    return current_expr;
+}
+
+fn findObjectFieldExpr(expr: []const u8, field_name: []const u8) ?[]const u8 {
+    if (!isObjectLiteral(expr)) return null;
+    const inner = expr[1 .. expr.len - 1];
+
+    var depth_brace: usize = 0;
+    var depth_bracket: usize = 0;
+    var depth_paren: usize = 0;
+    var quote: ?u8 = null;
+    var start: usize = 0;
+
+    for (inner, 0..) |c, idx| {
+        if (quote) |q| {
+            if (c == q and (idx == 0 or inner[idx - 1] != '\\')) quote = null;
+            continue;
+        }
+        switch (c) {
+            '\'', '"' => quote = c,
+            '{' => depth_brace += 1,
+            '}' => depth_brace -= 1,
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket -= 1,
+            '(' => depth_paren += 1,
+            ')' => depth_paren -= 1,
+            ',' => {
+                if (depth_brace == 0 and depth_bracket == 0 and depth_paren == 0) {
+                    if (matchObjectField(inner[start..idx], field_name)) |value| return value;
+                    start = idx + 1;
+                }
+            },
+            else => {},
+        }
+    }
+
+    return matchObjectField(inner[start..], field_name);
+}
+
+fn matchObjectField(part: []const u8, field_name: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, part, " \t");
+    const colon_idx = std.mem.indexOfScalar(u8, trimmed, ':') orelse return null;
+    const name = std.mem.trim(u8, trimmed[0..colon_idx], " \t");
+    if (!std.mem.eql(u8, name, field_name)) return null;
+    return std.mem.trim(u8, trimmed[colon_idx + 1 ..], " \t");
+}
+
+fn extractExpressionFieldNames(
+    allocator: Allocator,
+    expr: []const u8,
+    fields: *std.StringHashMap(void),
+    loop_vars: *std.StringHashMap(void),
+    local_vars: *std.StringHashMap(void),
+) !void {
+    const trimmed = std.mem.trim(u8, expr, " \t\r\n;");
+    if (trimmed.len == 0 or
+        isQuotedString(trimmed) or
+        isNumberLiteral(trimmed) or
+        std.mem.eql(u8, trimmed, "true") or
+        std.mem.eql(u8, trimmed, "false") or
+        std.mem.eql(u8, trimmed, "null") or
+        std.mem.eql(u8, trimmed, "undefined"))
+    {
+        return;
+    }
+    if (try parseObjectLiteral(allocator, trimmed)) |object_fields| {
+        defer freeObjectFields(allocator, object_fields);
+        for (object_fields) |field| {
+            try extractExpressionFieldNames(allocator, field.expr, fields, loop_vars, local_vars);
+        }
+        return;
+    }
+    if (try parseArrayLiteral(allocator, trimmed)) |items| {
+        defer {
+            for (items) |item| allocator.free(item);
+            allocator.free(items);
+        }
+        for (items) |item| {
+            try extractExpressionFieldNames(allocator, item, fields, loop_vars, local_vars);
+        }
+        return;
+    }
+    const parts = try splitTopLevel(allocator, trimmed, '+');
+    defer freePartsAllocator(allocator, parts);
+    if (parts.len > 1) {
+        for (parts) |part| {
+            try extractExpressionFieldNames(allocator, part, fields, loop_vars, local_vars);
+        }
+        return;
+    }
+    if (!isLoopVarReference(trimmed, loop_vars) and !isLocalVarReference(trimmed, local_vars) and isSimpleReference(trimmed)) {
+        try fields.put(trimmed, {});
+    }
+}
+
+fn isSimpleReference(expr: []const u8) bool {
+    for (expr, 0..) |c, idx| {
+        if (idx == 0) {
+            if (!std.ascii.isAlphabetic(c) and c != '_') return false;
+        } else {
+            if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '.') return false;
+        }
+    }
+    return true;
+}
+
+fn freePartsAllocator(allocator: Allocator, parts: [][]const u8) void {
+    allocator.free(parts);
 }
 
 // ============================================================================
@@ -1125,6 +1799,11 @@ pub fn parseTypeHintSpec(allocator: Allocator, spec: []const u8) !TypeInfo {
     if (std.mem.startsWith(u8, remaining, "@import(")) {
         info.import_type = remaining;
         return info;
+    }
+
+    // Accept both "{ ... }" and "struct { ... }" anonymous struct hints.
+    if (std.mem.startsWith(u8, remaining, "struct ")) {
+        remaining = std.mem.trim(u8, remaining["struct ".len..], " \t");
     }
 
     // Check for struct definition {...}
@@ -1379,4 +2058,102 @@ test "zig_codegen - @TypeOf with optional string type" {
     // Should be ?[]const u8 = null, not []const const u8 = &.{}
     try std.testing.expect(std.mem.indexOf(u8, zig_code, "?[]const u8 = null") != null);
     try std.testing.expect(std.mem.indexOf(u8, zig_code, "[]const const") == null);
+}
+
+test "zig_codegen - local var string alias" {
+    const allocator = std.testing.allocator;
+
+    const source =
+        \\- var greeting = "hello"
+        \\p= greeting
+    ;
+
+    var parse_result = try template.parseWithSource(allocator, source);
+    defer parse_result.deinit(allocator);
+
+    const fields = try extractFieldNames(allocator, parse_result.ast);
+    defer {
+        for (fields) |field| allocator.free(field);
+        allocator.free(fields);
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), fields.len);
+
+    var cg = Codegen.init(allocator);
+    defer cg.deinit();
+
+    const zig_code = try cg.generate(parse_result.ast, "render", fields, null);
+    defer allocator.free(zig_code);
+
+    try std.testing.expect(std.mem.indexOf(u8, zig_code, "const greeting = \"hello\";") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_code, "appendEscaped(&buf, allocator, greeting)") != null);
+}
+
+test "zig_codegen - local var object literal uses nested data reference" {
+    const allocator = std.testing.allocator;
+
+    const source =
+        \\//- @TypeOf(user): struct { name: []const u8 }
+        \\- var alteredUser = { name: 'Mr. ' + user.name }
+        \\h1 Ciao #{alteredUser.name}
+    ;
+
+    var parse_result = try template.parseWithSource(allocator, source);
+    defer parse_result.deinit(allocator);
+
+    const fields = try extractFieldNames(allocator, parse_result.ast);
+    defer {
+        for (fields) |field| allocator.free(field);
+        allocator.free(fields);
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), fields.len);
+    try std.testing.expectEqualStrings("user", fields[0]);
+
+    var cg = Codegen.init(allocator);
+    defer cg.deinit();
+
+    const zig_code = try cg.generate(parse_result.ast, "render", fields, null);
+    defer allocator.free(zig_code);
+
+    try std.testing.expect(std.mem.indexOf(u8, zig_code, "const alteredUser = .{ .name = try helpers.concat(temp_allocator, .{ \"Mr. \", data.user.name }) };") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_code, "alteredUser.name") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_code, "alteredUser_name") == null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_code, "user_name") == null);
+}
+
+test "zig_codegen - dynamic local statements fall back to shared js runtime" {
+    const allocator = std.testing.allocator;
+
+    const source =
+        \\//- @TypeOf(user): struct { name: []const u8 }
+        \\- var alteredUser = { name: 'Mr. ' + user.name.toUpperCase(), is_japanese: true }
+        \\- alteredUser.name += alteredUser.is_japanese ? '-san' : ''
+        \\h1 Ciaooo #{alteredUser.name}
+    ;
+
+    var parse_result = try template.parseWithSource(allocator, source);
+    defer parse_result.deinit(allocator);
+
+    const fields = try extractFieldNames(allocator, parse_result.ast);
+    defer {
+        for (fields) |field| allocator.free(field);
+        allocator.free(fields);
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), fields.len);
+    try std.testing.expectEqualStrings("user", fields[0]);
+
+    var cg = Codegen.init(allocator);
+    defer cg.deinit();
+
+    const zig_code = try cg.generate(parse_result.ast, "render", fields, null);
+    defer allocator.free(zig_code);
+
+    try std.testing.expect(std.mem.indexOf(u8, zig_code, "const mujs = pugz.mujs_wrapper;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_code, "var js_runtime = try mujs.JsRuntime.init(allocator);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_code, "_ = js_runtime.exec(\"var alteredUser = { name: 'Mr. ' + user.name.toUpperCase(), is_japanese: true }\") catch {};") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_code, "_ = js_runtime.exec(\"alteredUser.name += alteredUser.is_japanese ? '-san' : ''\") catch {};") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_code, "const js_value = js_runtime.evalExpression(\"alteredUser.name\") catch null;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zig_code, "alteredUser_name") == null);
 }

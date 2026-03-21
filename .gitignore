@@ -17,3 +17,7 @@ generated.zig
 # OS
 .DS_Store
 Thumbs.db
+
+# Vendored build artifacts
+vendor/mujs/*.a
+vendor/mujs/*.o
