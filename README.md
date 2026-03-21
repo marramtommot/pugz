@@ -14,6 +14,12 @@ expressions during direct rendering.
 This fork remains MIT-licensed. Vendored MuJS sources in `vendor/mujs` retain
 their original ISC license; see `vendor/mujs/COPYING`.
 
+## What This Fork Changes
+
+- Keeps runtime rendering and compiled rendering closer in behavior
+- Evaluates more dynamic template expressions during direct rendering
+- Uses shared compilation paths to reduce drift between CLI and build-step output
+
 ## Features
 
 - Pug syntax (tags, classes, IDs, attributes)
@@ -25,6 +31,9 @@ their original ISC license; see `vendor/mujs/COPYING`.
 - Mixins with parameters, defaults, rest args, and block content
 - Comments (rendered and unbuffered)
 - Pretty printing with indentation
+- Direct rendering and compiled rendering kept behaviorally aligned
+- Runtime evaluation of dynamic template expressions via MuJS
+- Compiled templates with support for typed data hints and local template variables
 
 ## Installation
 
@@ -201,10 +210,11 @@ fn handler(res: *httpz.Response) !void {
 - Zero parsing overhead at runtime
 - Type-safe data binding with compile-time errors
 - Template inheritance (`extends`/`block`) fully resolved at build time
+- Better parity with direct runtime rendering for dynamic template logic
 
 **Current limitations:**
-- `each`/`if` statements not yet supported in compiled mode
-- All data fields must be `[]const u8`
+- Some JavaScript semantics still depend on MuJS-backed fallbacks
+- Compiled-mode support for highly dynamic templates is still evolving
 
 See `examples/demo/` for a complete working example.
 
