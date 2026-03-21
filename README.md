@@ -221,6 +221,15 @@ See `examples/demo/` for a complete working example.
 Benchmark characteristics may change as runtime rendering and compiled
 rendering continue to converge in behavior.
 
+## Performance
+
+Compiled templates avoid parse overhead and remain the recommended path for
+production workloads that care about throughput.
+
+Direct runtime rendering in this fork favors behavior parity with compiled
+templates, including support for more dynamic expression evaluation, so it is
+not necessarily the fastest path in benchmark-heavy workloads.
+
 ---
 
 ## ViewEngine Options
@@ -265,31 +274,20 @@ const html = try engine.render(arena.allocator(), "index", data);
 
 ## Benchmarks
 
-Same templates and data (`src/tests/benchmarks/templates/`), MacBook Air M2, 2000 iterations, best of 5 runs.
+The repository includes benchmark templates under
+`src/tests/benchmarks/templates/` and a `zig build bench` target covering:
 
-### Benchmark Modes
+- cached AST rendering
+- parse-and-render on every iteration
+- precompiled template rendering
 
-| Mode | Description |
-|------|-------------|
-| **Pug.js** | Node.js Pug - compile once, render many |
-| **Prerender** | Pugz - parse + render every iteration (no caching) |
-| **Cached** | Pugz - parse once, render many (like Pug.js) |
-| **Compiled** | Pugz - pre-compiled to Zig functions (zero parse overhead) |
+Local runs on Apple Silicon and Raspberry Pi 5 show compiled templates
+outperforming direct runtime rendering by a large margin, while direct runtime
+rendering in this fork trades some throughput for better behavioral parity with
+compiled templates.
 
-### Results
-
-| Template | Pug.js | Prerender | Cached | Compiled |
-|----------|--------|-----------|--------|----------|
-| simple-0 | 0.8ms | 23.1ms | 132.3µs | 15.9µs |
-| simple-1 | 1.5ms | 33.5ms | 609.3µs | 17.3µs |
-| simple-2 | 1.7ms | 38.4ms | 936.8µs | 17.8µs |
-| if-expression | 0.6ms | 28.8ms | 23.0µs | 15.5µs |
-| projects-escaped | 4.6ms | 34.2ms | 1.2ms | 15.8µs |
-| search-results | 15.3ms | 34.0ms | 43.5µs | 15.6µs |
-| friends | 156.7ms | 34.7ms | 739.0µs | 16.8µs |
-| **TOTAL** | **181.3ms** | **227.7ms** | **3.7ms** | **114.8µs** |
-
-Compiled templates are ~32x faster than cached and ~2000x faster than prerender.
+Benchmark numbers depend heavily on machine, allocator behavior, and workload
+shape, so the README intentionally avoids pinning exact results.
 
 ### Run Benchmarks
 
@@ -297,7 +295,7 @@ Compiled templates are ~32x faster than cached and ~2000x faster than prerender.
 # Pugz (all modes)
 zig build bench
 
-# Pug.js (for comparison)
+# Optional: Pug.js comparison benchmark
 cd src/tests/benchmarks/pugjs && npm install && npm run bench
 ```
 
