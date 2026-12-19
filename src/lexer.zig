@@ -186,7 +186,7 @@ pub const Token = struct {
 const BracketType = enum { paren, brace, bracket };
 
 const CharParserState = struct {
-    nesting_stack: std.ArrayList(BracketType) = .{},
+    nesting_stack: std.ArrayList(BracketType) = .empty,
     in_string: bool = false,
     string_char: ?u8 = null,
     in_template: bool = false,
@@ -332,14 +332,14 @@ pub const Lexer = struct {
     interpolated: bool,
     lineno: usize,
     colno: usize,
-    indent_stack: std.ArrayList(usize) = .{},
+    indent_stack: std.ArrayList(usize) = .empty,
     indent_re_type: ?IndentType = null,
     interpolation_allowed: bool,
-    tokens: std.ArrayList(Token) = .{},
+    tokens: std.ArrayList(Token) = .empty,
     ended: bool,
     last_error: ?LexerError = null,
     /// Buffers from sub-lexers that need to be freed when this lexer is destroyed
-    sub_lexer_buffers: std.ArrayList([]const u8) = .{},
+    sub_lexer_buffers: std.ArrayList([]const u8) = .empty,
 
     const IndentType = enum { tabs, spaces };
 
@@ -361,7 +361,7 @@ pub const Lexer = struct {
         }
 
         // Normalize line endings
-        var normalized: std.ArrayList(u8) = .{};
+        var normalized: std.ArrayList(u8) = .empty;
         errdefer normalized.deinit(allocator);
 
         var i: usize = 0;
@@ -380,7 +380,7 @@ pub const Lexer = struct {
             }
         }
 
-        var indent_stack: std.ArrayList(usize) = .{};
+        var indent_stack: std.ArrayList(usize) = .empty;
         try indent_stack.append(allocator, 0);
 
         const input_slice = try normalized.toOwnedSlice(allocator);
@@ -396,7 +396,7 @@ pub const Lexer = struct {
             .colno = options.starting_column,
             .indent_stack = indent_stack,
             .interpolation_allowed = true,
-            .tokens = .{},
+            .tokens = .empty,
             .ended = false,
         };
     }
@@ -800,7 +800,7 @@ pub const Lexer = struct {
 
     /// Comptime-generated lookup table for word characters (alphanumeric + underscore)
     const word_char_table: [256]bool = blk: {
-        var table: [256]bool = .{false} ** 256;
+        var table: [256]bool = @splat(false);
         var i: u16 = 'a';
         while (i <= 'z') : (i += 1) table[i] = true;
         i = 'A';
@@ -1356,7 +1356,7 @@ pub const Lexer = struct {
 
     /// Validates that brackets in an expression are balanced
     fn validateExpressionBrackets(self: *Lexer, expr: []const u8) bool {
-        var bracket_stack = std.ArrayList(u8){};
+        var bracket_stack = std.ArrayList(u8).empty;
         defer bracket_stack.deinit(self.allocator);
 
         var in_string: u8 = 0;
@@ -2316,8 +2316,8 @@ pub const Lexer = struct {
         self.tokens.append(self.allocator, start_token) catch return false;
 
         var string_ptr: usize = 0;
-        var tokens_list: std.ArrayList([]const u8) = .{};
-        var token_indent_list: std.ArrayList(bool) = .{};
+        var tokens_list: std.ArrayList([]const u8) = .empty;
+        var token_indent_list: std.ArrayList(bool) = .empty;
         defer tokens_list.deinit(self.allocator);
         defer token_indent_list.deinit(self.allocator);
 

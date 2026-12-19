@@ -20,6 +20,8 @@
 //       +card("Title", "content")
 
 const std = @import("std");
+const files = @import("template_fs.zig");
+const resolve = if (files.legacy) std.fs.path.resolve else std.fs.path.resolveAlloc;
 const template = @import("template.zig");
 const parser = @import("parser.zig");
 const mixin = @import("mixin.zig");
@@ -100,7 +102,7 @@ pub const ViewEngine = struct {
         const full_path = self.resolvePath(allocator, resolved_template_path) catch |err| {
             log.err("❌ resolvePath: '{s}' — {}", .{ template_path, err });
             if (@errorReturnTrace()) |trace| {
-                std.debug.dumpStackTrace(trace.*);
+                if (files.legacy) std.debug.dumpStackTrace(trace.*) else std.debug.dumpErrorReturnTrace(trace);
             }
             return switch (err) {
                 error.PathEscapesRoot => ViewEngineError.PathEscapesRoot,
@@ -110,10 +112,10 @@ pub const ViewEngine = struct {
         defer allocator.free(full_path);
 
         // Read template file
-        const source = std.fs.cwd().readFileAlloc(allocator, full_path, 10 * 1024 * 1024) catch |err| {
+        const source = files.read(allocator, full_path, 10 * 1024 * 1024) catch |err| {
             log.err("❌ readFile: '{s}' — {}", .{ full_path, err });
             if (@errorReturnTrace()) |trace| {
-                std.debug.dumpStackTrace(trace.*);
+                if (files.legacy) std.debug.dumpStackTrace(trace.*) else std.debug.dumpErrorReturnTrace(trace);
             }
             return switch (err) {
                 error.FileNotFound => ViewEngineError.TemplateNotFound,
@@ -131,7 +133,7 @@ pub const ViewEngine = struct {
         var parse_result = template.parseWithSource(allocator, source) catch |err| {
             log.err("❌ parse: '{s}' — {}", .{ full_path, err });
             if (@errorReturnTrace()) |trace| {
-                std.debug.dumpStackTrace(trace.*);
+                if (files.legacy) std.debug.dumpStackTrace(trace.*) else std.debug.dumpErrorReturnTrace(trace);
             }
             return ViewEngineError.ParseError;
         };
@@ -321,7 +323,7 @@ pub const ViewEngine = struct {
 
         // Normalize the path (resolve ".." and ".")
         // We need to handle this manually since std.fs.path.resolve needs absolute paths
-        var components = std.ArrayList([]const u8){};
+        var components = std.ArrayList([]const u8).empty;
         defer components.deinit(allocator);
 
         var iter = std.mem.splitScalar(u8, joined, '/');
@@ -368,21 +370,21 @@ pub const ViewEngine = struct {
         defer allocator.free(full_path);
 
         // Get absolute paths for security check
-        const abs_views_dir = std.fs.cwd().realpathAlloc(allocator, self.options.views_dir) catch {
+        const abs_views_dir = files.realpath(allocator, self.options.views_dir) catch {
             return ViewEngineError.ReadError;
         };
         defer allocator.free(abs_views_dir);
 
         // Resolve the full template path to absolute
-        const abs_template_path = std.fs.cwd().realpathAlloc(allocator, full_path) catch {
+        const abs_template_path = files.realpath(allocator, full_path) catch {
             // File might not exist yet, or path may be invalid
             // In this case, manually construct the absolute path
-            const cwd = std.fs.cwd().realpathAlloc(allocator, ".") catch {
+            const cwd = files.realpath(allocator, ".") catch {
                 return ViewEngineError.ReadError;
             };
             defer allocator.free(cwd);
 
-            const resolved = std.fs.path.resolve(allocator, &.{ cwd, full_path }) catch {
+            const resolved = resolve(allocator, &.{ cwd, full_path }) catch {
                 return ViewEngineError.OutOfMemory;
             };
 

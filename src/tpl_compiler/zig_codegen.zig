@@ -6,7 +6,7 @@
 //
 // Generated code pattern:
 //   pub fn render(allocator: Allocator, data: Data) ![]const u8 {
-//       var buf: std.ArrayList(u8) = .{};
+//       var buf: std.ArrayList(u8) = .empty;
 //       defer buf.deinit(allocator);
 //       try buf.appendSlice(allocator, "<html><body>");
 //       try runtime.appendEscaped(&buf, allocator, data.field);
@@ -69,10 +69,10 @@ pub const Codegen = struct {
     pub fn init(allocator: Allocator) Codegen {
         return .{
             .allocator = allocator,
-            .output = .{},
+            .output = .empty,
             .indent_level = 0,
             .terse = true, // Default to HTML5
-            .static_buffer = .{},
+            .static_buffer = .empty,
             .type_hints = std.StringHashMap(TypeInfo).init(allocator),
             .current_loop_var = null,
             .local_vars = std.StringHashMap([]const u8).init(allocator),
@@ -165,7 +165,7 @@ pub const Codegen = struct {
 
         // Initialize buffer
         try self.writeIndent();
-        try self.writeLine("var buf: std.ArrayList(u8) = .{};");
+        try self.writeLine("var buf: std.ArrayList(u8) = .empty;");
         try self.writeIndent();
         try self.writeLine("defer buf.deinit(allocator);");
 
@@ -186,7 +186,7 @@ pub const Codegen = struct {
         if (self.uses_temp_allocator) {
             const marker = "defer buf.deinit(allocator);\n";
             if (std.mem.indexOf(u8, self.output.items, marker)) |idx| {
-                var insertion: std.ArrayList(u8) = .{};
+                var insertion: std.ArrayList(u8) = .empty;
                 defer insertion.deinit(self.allocator);
                 try insertion.appendSlice(self.allocator,
                     \\        var temp_arena = std.heap.ArenaAllocator.init(allocator);
@@ -211,7 +211,7 @@ pub const Codegen = struct {
 
             const marker = "defer buf.deinit(allocator);\n";
             if (std.mem.indexOf(u8, self.output.items, marker)) |idx| {
-                var insertion: std.ArrayList(u8) = .{};
+                var insertion: std.ArrayList(u8) = .empty;
                 defer insertion.deinit(self.allocator);
                 try insertion.appendSlice(self.allocator,
                     \\        var js_runtime = try mujs.JsRuntime.init(allocator);
@@ -1268,7 +1268,7 @@ pub fn extractFieldNames(allocator: Allocator, ast: *Node) ![][]const u8 {
     try collectTypeHints(allocator, ast, &type_hints);
 
     // Convert to sorted slice, collapsing dotted fields whose base has a typed struct/import field
-    var result: std.ArrayList([]const u8) = .{};
+    var result: std.ArrayList([]const u8) = .empty;
     errdefer {
         for (result.items) |item| allocator.free(item);
         result.deinit(allocator);
@@ -1568,7 +1568,7 @@ fn isArrayLiteral(expr: []const u8) bool {
 }
 
 fn splitTopLevel(allocator: Allocator, expr: []const u8, delimiter: u8) ![][]const u8 {
-    var parts: std.ArrayList([]const u8) = .{};
+    var parts: std.ArrayList([]const u8) = .empty;
     errdefer parts.deinit(allocator);
 
     var depth_brace: usize = 0;
@@ -1612,7 +1612,7 @@ fn parseObjectLiteral(allocator: Allocator, expr: []const u8) !?[]ObjectField {
         allocator.free(parts);
     }
 
-    var fields: std.ArrayList(ObjectField) = .{};
+    var fields: std.ArrayList(ObjectField) = .empty;
     errdefer {
         for (fields.items) |field| {
             allocator.free(field.name);

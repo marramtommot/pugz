@@ -1,5 +1,6 @@
 const std = @import("std");
 const fs = std.fs;
+const files = @import("../template_fs.zig");
 const mem = std.mem;
 
 const mixin = @import("../mixin.zig");
@@ -101,7 +102,7 @@ pub fn compileSingleFileFlat(
     const output_path = try fs.path.join(allocator, &.{ output_dir, flat_name });
     defer allocator.free(output_path);
 
-    try fs.cwd().writeFile(.{ .sub_path = output_path, .data = zig_code });
+    try files.write(output_path, zig_code);
 
     const name = try makeTemplateName(allocator, trimmed_views);
     const output_copy = try allocator.dupe(u8, flat_name);
@@ -139,13 +140,14 @@ pub fn compileDirectoryFlat(
             template_map,
             verbose,
         ) catch |err| {
-            std.debug.print("  ERROR: Failed to compile {s}: {}\n", .{ pug_file, err });
+            std.debug.print("  ERROR: Failed to compile {s}: {s}\n", .{ pug_file, @errorName(err) });
+            return err;
         };
     }
 }
 
 pub fn findPugFiles(allocator: mem.Allocator, dir_path: []const u8) ![][]const u8 {
-    var results: std.ArrayList([]const u8) = .{};
+    var results: std.ArrayList([]const u8) = .empty;
     errdefer {
         for (results.items) |item| allocator.free(item);
         results.deinit(allocator);
@@ -156,11 +158,11 @@ pub fn findPugFiles(allocator: mem.Allocator, dir_path: []const u8) ![][]const u
 }
 
 fn findPugFilesRecursive(allocator: mem.Allocator, dir_path: []const u8, results: *std.ArrayList([]const u8)) !void {
-    var dir = try fs.cwd().openDir(dir_path, .{ .iterate = true });
-    defer dir.close();
+    var dir = if (files.legacy) try fs.cwd().openDir(dir_path, .{ .iterate = true }) else try std.Io.Dir.cwd().openDir(files.io(), dir_path, .{ .iterate = true });
+    defer if (files.legacy) dir.close() else dir.close(files.io());
 
     var iter = dir.iterate();
-    while (try iter.next()) |entry| {
+    while (if (files.legacy) try iter.next() else try iter.next(files.io())) |entry| {
         const full_path = try fs.path.join(allocator, &.{ dir_path, entry.name });
         errdefer allocator.free(full_path);
 
@@ -189,7 +191,7 @@ pub fn makeTemplateName(allocator: mem.Allocator, path: []const u8) ![]const u8 
     else
         path;
 
-    var result: std.ArrayList(u8) = .{};
+    var result: std.ArrayList(u8) = .empty;
     defer result.deinit(allocator);
 
     for (without_ext) |c| {
@@ -209,7 +211,7 @@ pub fn makeFlatFileName(allocator: mem.Allocator, path: []const u8) ![]const u8 
     else
         path;
 
-    var result: std.ArrayList(u8) = .{};
+    var result: std.ArrayList(u8) = .empty;
     defer result.deinit(allocator);
 
     for (without_ext) |c| {
@@ -230,13 +232,13 @@ pub fn generateRootZig(
     template_map: *std.StringHashMap([]const u8),
     banner: []const u8,
 ) !void {
-    var output: std.ArrayList(u8) = .{};
+    var output: std.ArrayList(u8) = .empty;
     defer output.deinit(allocator);
 
     try output.appendSlice(allocator, banner);
     try output.appendSlice(allocator, "\n\n");
 
-    var names: std.ArrayList([]const u8) = .{};
+    var names: std.ArrayList([]const u8) = .empty;
     defer names.deinit(allocator);
 
     var iter = template_map.keyIterator();
@@ -272,7 +274,7 @@ pub fn generateRootZig(
     const root_path = try fs.path.join(allocator, &.{ output_dir, "root.zig" });
     defer allocator.free(root_path);
 
-    try fs.cwd().writeFile(.{ .sub_path = root_path, .data = output.items });
+    try files.write(root_path, output.items);
 }
 
 pub fn copyHelpersZig(allocator: mem.Allocator, output_dir: []const u8) !void {
@@ -280,5 +282,5 @@ pub fn copyHelpersZig(allocator: mem.Allocator, output_dir: []const u8) !void {
     const output_path = try fs.path.join(allocator, &.{ output_dir, "helpers.zig" });
     defer allocator.free(output_path);
 
-    try fs.cwd().writeFile(.{ .sub_path = output_path, .data = helpers_source });
+    try files.write(output_path, helpers_source);
 }

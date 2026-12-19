@@ -47,7 +47,7 @@ pub const PugError = struct {
 
     /// Format as JSON-like structure for serialization
     pub fn toJson(self: *const PugError, allocator: Allocator) ![]const u8 {
-        var result: ArrayList(u8) = .{};
+        var result: ArrayList(u8) = .empty;
         errdefer result.deinit(allocator);
 
         try result.appendSlice(allocator, "{\"code\":\"");
@@ -150,7 +150,7 @@ fn formatErrorMessage(
 ) ![]const u8 {
     _ = code; // Code is embedded in PugError struct
 
-    var result: ArrayList(u8) = .{};
+    var result: ArrayList(u8) = .empty;
     errdefer result.deinit(allocator);
 
     // Header: filename:line:column or Pug:line:column
@@ -231,7 +231,7 @@ fn formatErrorMessage(
 
 /// Split source into lines (handles \n, \r\n, \r)
 fn splitLines(allocator: Allocator, src: []const u8) ![][]const u8 {
-    var lines: ArrayList([]const u8) = .{};
+    var lines: ArrayList([]const u8) = .empty;
     errdefer lines.deinit(allocator);
 
     var start: usize = 0;

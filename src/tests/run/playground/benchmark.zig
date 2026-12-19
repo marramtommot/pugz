@@ -57,10 +57,12 @@ pub fn main() !void {
     try benchmark("small", small, &iterations, &elapsed_ns);
 
     // Medium template - Array(30).join(str) creates 29 copies in JS
-    const medium = small ** 29;
+    const medium_copies: [29][small.len]u8 = @splat(small.*);
+    const medium = std.mem.asBytes(&medium_copies);
     try benchmark("medium", medium, &iterations, &elapsed_ns);
 
     // Large template - Array(100).join(str) creates 99 copies in JS
-    const large = small ** 99;
+    const large_copies: [99][small.len]u8 = @splat(small.*);
+    const large = std.mem.asBytes(&large_copies);
     try benchmark("large", large, &iterations, &elapsed_ns);
 }

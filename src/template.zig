@@ -112,7 +112,7 @@ pub fn renderWithData(allocator: Allocator, source: []const u8, data: anytype) !
 /// Render a pre-parsed AST with data. Use this for better performance when
 /// rendering the same template multiple times - parse once, render many.
 pub fn renderAst(allocator: Allocator, ast: *Node, data: anytype) ![]const u8 {
-    var output = std.ArrayList(u8){};
+    var output = std.ArrayList(u8).empty;
     errdefer output.deinit(allocator);
 
     // Use a shared JS runtime so runtime rendering can evaluate the same
@@ -152,7 +152,7 @@ pub fn renderAstWithMixins(allocator: Allocator, ast: *Node, data: anytype, regi
 
 /// Render a pre-parsed AST with data, mixin registry, and render options.
 pub fn renderAstWithMixinsAndOptions(allocator: Allocator, ast: *Node, data: anytype, registry: *const MixinRegistry, options: RenderOptions) ![]const u8 {
-    var output = std.ArrayList(u8){};
+    var output = std.ArrayList(u8).empty;
     errdefer output.deinit(allocator);
 
     const js_runtime = try initJsRuntime(allocator, data);
@@ -696,7 +696,7 @@ fn bindMixinArguments(
     bindings: *std.StringHashMapUnmanaged([]const u8),
 ) !void {
     // Parse parameter names from definition: "text, type" or "text, type='primary'"
-    var param_names = std.ArrayList([]const u8){};
+    var param_names = std.ArrayList([]const u8).empty;
     defer param_names.deinit(allocator);
 
     var param_iter = std.mem.splitSequence(u8, params, ",");
@@ -719,7 +719,7 @@ fn bindMixinArguments(
     }
 
     // Parse argument values from call: "'Click', 'primary'" or "text='Click'"
-    var arg_values = std.ArrayList([]const u8){};
+    var arg_values = std.ArrayList([]const u8).empty;
     defer arg_values.deinit(allocator);
 
     // Simple argument parsing - split by comma but respect quotes

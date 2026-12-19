@@ -129,7 +129,7 @@ fn expandNode(
     // For other nodes, clone and recurse into children
     const new_node = allocator.create(Node) catch return error.OutOfMemory;
     new_node.* = node.*;
-    new_node.nodes = .{};
+    new_node.nodes = .empty;
     new_node.consequent = null;
     new_node.alternate = null;
 
@@ -247,8 +247,8 @@ fn expandNodeWithArgs(
     // Clone the node
     const new_node = allocator.create(Node) catch return error.OutOfMemory;
     new_node.* = node.*;
-    new_node.nodes = .{};
-    new_node.attrs = .{};
+    new_node.nodes = .empty;
+    new_node.attrs = .empty;
     new_node.consequent = null;
     new_node.alternate = null;
 
@@ -341,7 +341,7 @@ fn substituteArgs(
     }
 
     // Perform substitution
-    var result = std.ArrayList(u8){};
+    var result = std.ArrayList(u8).empty;
     errdefer result.deinit(allocator);
 
     var i: usize = 0;
@@ -387,7 +387,7 @@ fn evaluateStringConcat(allocator: Allocator, expr: []const u8) ![]const u8 {
     // Check if there's a + operator (string concat)
     _ = mem.indexOf(u8, expr, " + ") orelse return expr;
 
-    var result = std.ArrayList(u8){};
+    var result = std.ArrayList(u8).empty;
     errdefer result.deinit(allocator);
 
     var remaining = expr;
@@ -455,7 +455,7 @@ fn bindArguments(
     bindings: *std.StringHashMapUnmanaged([]const u8),
 ) MixinError!void {
     // Parse parameter names from definition: "text, type" or "text, type='primary'"
-    var param_names = std.ArrayList([]const u8){};
+    var param_names = std.ArrayList([]const u8).empty;
     defer param_names.deinit(allocator);
 
     var param_iter = mem.splitSequence(u8, params, ",");
@@ -478,7 +478,7 @@ fn bindArguments(
     }
 
     // Parse argument values from call: "'Click', 'primary'" or "text='Click'"
-    var arg_values = std.ArrayList([]const u8){};
+    var arg_values = std.ArrayList([]const u8).empty;
     defer arg_values.deinit(allocator);
 
     // Simple argument parsing - split by comma but respect quotes
@@ -537,8 +537,8 @@ fn stripQuotes(val: []const u8) []const u8 {
 fn cloneNode(allocator: Allocator, node: *Node) MixinError!*Node {
     const new_node = allocator.create(Node) catch return error.OutOfMemory;
     new_node.* = node.*;
-    new_node.nodes = .{};
-    new_node.attrs = .{};
+    new_node.nodes = .empty;
+    new_node.attrs = .empty;
 
     // Clone attributes
     for (node.attrs.items) |attr| {

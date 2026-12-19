@@ -12,9 +12,9 @@ pub fn main() !void {
     std.debug.print("=== Zig Pugz Playground ===\n\n", .{});
 
     // Open the examples directory relative to cwd
-    var dir = fs.cwd().openDir("playground/examples", .{ .iterate = true }) catch |err| {
+    var dir = fs.cwd().openDir("playground/examples", .{ .iterate = true }) catch fallback: {
         // Try from playground directory
-        dir = fs.cwd().openDir("examples", .{ .iterate = true }) catch {
+        break :fallback fs.cwd().openDir("examples", .{ .iterate = true }) catch |err| {
             std.debug.print("Error opening examples directory: {}\n", .{err});
             return;
         };

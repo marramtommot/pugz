@@ -64,7 +64,7 @@ pub fn stripComments(
     options: StripCommentsOptions,
 ) StripCommentsError!StripCommentsResult {
     var result = StripCommentsResult{
-        .tokens = .{},
+        .tokens = .empty,
     };
 
     // State tracking

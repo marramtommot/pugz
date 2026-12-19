@@ -195,3 +195,23 @@ pub const CompileStep = struct {
 pub fn addCompileStep(b: *Build, options: CompileOptions) *CompileStep {
     return CompileStep.create(b, options);
 }
+
+pub const TemplateRun = struct {
+    run: *Step.Run,
+    root: Build.LazyPath,
+};
+
+pub fn addTemplateRun(b: *Build, source: Build.LazyPath, views: Build.LazyPath, dirs: []const Build.LazyPath) TemplateRun {
+    const generator = b.addExecutable(.{
+        .name = "pugz-generate",
+        .root_module = b.createModule(.{
+            .root_source_file = source,
+            .target = b.graph.host,
+        }),
+    });
+    const run = b.addRunArtifact(generator);
+    const output = run.addOutputDirectoryArg("generated");
+    run.addDirectoryArg(views);
+    for (dirs) |dir| run.addDirectoryArg(dir);
+    return .{ .run = run, .root = output.path(b, "root.zig") };
+}

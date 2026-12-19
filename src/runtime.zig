@@ -45,7 +45,7 @@ pub fn escape(allocator: Allocator, html: []const u8) ![]const u8 {
         return try allocator.dupe(u8, html);
     }
 
-    var result: ArrayList(u8) = .{};
+    var result: ArrayList(u8) = .empty;
     errdefer result.deinit(allocator);
 
     for (html) |c| {
@@ -84,7 +84,7 @@ pub fn style(allocator: Allocator, val: StyleValue) ![]const u8 {
             return try allocator.dupe(u8, s);
         },
         .object => |props| {
-            var result: ArrayList(u8) = .{};
+            var result: ArrayList(u8) = .empty;
             errdefer result.deinit(allocator);
 
             for (props) |prop| {
@@ -111,7 +111,7 @@ pub const AttrValue = union(enum) {
 /// Returns empty string for false/null values.
 /// For true values, returns terse form " key" or full form " key="key"".
 pub fn attr(allocator: Allocator, key: []const u8, val: AttrValue, escaped: bool, terse: bool) ![]const u8 {
-    var result: ArrayList(u8) = .{};
+    var result: ArrayList(u8) = .empty;
     errdefer result.deinit(allocator);
     try appendAttr(allocator, &result, key, val, escaped, terse);
     if (result.items.len == 0) {
@@ -186,7 +186,7 @@ pub const ClassCondition = struct {
 /// Arrays are flattened, objects include keys with truthy values.
 /// Optimized to minimize allocations by writing directly to result buffer.
 pub fn classes(allocator: Allocator, val: ClassValue, escaping: ?[]const bool) ![]const u8 {
-    var result: ArrayList(u8) = .{};
+    var result: ArrayList(u8) = .empty;
     errdefer result.deinit(allocator);
 
     try classesInternal(allocator, val, escaping, &result, 0);
@@ -236,7 +236,7 @@ fn classesInternal(
                     const had_content = start_len > 0;
 
                     // Temporarily collect the class string
-                    var temp: ArrayList(u8) = .{};
+                    var temp: ArrayList(u8) = .empty;
                     defer temp.deinit(allocator);
                     try classesInternal(allocator, item, null, &temp, depth + 1);
 
@@ -268,7 +268,7 @@ pub fn appendEscaped(allocator: Allocator, result: *ArrayList(u8), html: []const
 
 /// Comptime-generated lookup table for HTML character escaping
 const escape_table: [256]?[]const u8 = blk: {
-    var table: [256]?[]const u8 = .{null} ** 256;
+    var table: [256]?[]const u8 = @splat(null);
     table['"'] = "&quot;";
     table['&'] = "&amp;";
     table['<'] = "&lt;";
@@ -396,7 +396,7 @@ pub const AttrEntry = struct {
 /// Render multiple attributes.
 /// Class attributes are processed specially and placed first.
 pub fn attrs(allocator: Allocator, entries: []const AttrEntry, terse: bool) ![]const u8 {
-    var result: ArrayList(u8) = .{};
+    var result: ArrayList(u8) = .empty;
     errdefer result.deinit(allocator);
 
     // First pass: find and render class attribute
@@ -474,7 +474,7 @@ fn ensureTrailingSemicolon(allocator: Allocator, s: []const u8) ![]const u8 {
     if (s.len == 0) return try allocator.dupe(u8, "");
     if (s[s.len - 1] == ';') return try allocator.dupe(u8, s);
 
-    var result: ArrayList(u8) = .{};
+    var result: ArrayList(u8) = .empty;
     errdefer result.deinit(allocator);
     try result.appendSlice(allocator, s);
     try result.append(allocator, ';');
@@ -751,7 +751,7 @@ fn mergeStyleValue(result: *MergedAttrs, idx: usize, value: MergedAttrValue) !vo
                     const s2 = try ensureTrailingSemicolon(allocator, s);
                     defer allocator.free(s2);
 
-                    var combined: ArrayList(u8) = .{};
+                    var combined: ArrayList(u8) = .empty;
                     errdefer combined.deinit(allocator);
                     try combined.appendSlice(allocator, s1);
                     try combined.appendSlice(allocator, s2);
@@ -842,7 +842,7 @@ pub const PugError = struct {
 };
 
 fn formatErrorMessage(allocator: Allocator, err_message: []const u8, filename: ?[]const u8, line: usize, src: []const u8) ![]const u8 {
-    var result: ArrayList(u8) = .{};
+    var result: ArrayList(u8) = .empty;
     errdefer result.deinit(allocator);
 
     // Add filename and line

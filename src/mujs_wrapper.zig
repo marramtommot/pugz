@@ -107,7 +107,7 @@ pub const JsRuntime = struct {
     }
 
     pub fn setGlobalValue(self: *Self, name: []const u8, value: anytype) !void {
-        var js_code: std.ArrayList(u8) = .{};
+        var js_code: std.ArrayList(u8) = .empty;
         defer js_code.deinit(self.allocator);
 
         try js_code.appendSlice(self.allocator, "var ");

@@ -30,12 +30,14 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    cli_exe.linkLibC();
+    cli_exe.root_module.link_libc = true;
     b.installArtifact(cli_exe);
 
     // CLI run step for manual testing
     const run_cli = b.addRunArtifact(cli_exe);
-    if (b.args) |args| {
+    if (@hasDecl(std.Build.Step.Run, "addPassthruArgs")) {
+        run_cli.addPassthruArgs();
+    } else if (b.args) |args| {
         run_cli.addArgs(args);
     }
     const cli_step = b.step("cli", "Run the pug-compile CLI tool");
@@ -49,7 +51,7 @@ pub fn build(b: *std.Build) void {
     const mod_tests = b.addTest(.{
         .root_module = mod,
     });
-    mod_tests.linkLibC();
+    mod_tests.root_module.link_libc = true;
     const run_mod_tests = b.addRunArtifact(mod_tests);
 
     // Source file unit tests
@@ -77,7 +79,7 @@ pub fn build(b: *std.Build) void {
             }),
         });
         configureMujs(file_tests.root_module, mujs_dir);
-        file_tests.linkLibC();
+        file_tests.root_module.link_libc = true;
         source_test_steps[i] = b.addRunArtifact(file_tests);
     }
 
@@ -148,9 +150,14 @@ pub fn build(b: *std.Build) void {
     // ============================================================================
 
     // Example: Using compiled templates (only if generated/ exists)
-    const generated_exists = blk: {
+    const generated_exists = if (@hasDecl(std.fs, "cwd")) blk: {
         var f = std.fs.cwd().openDir("generated", .{}) catch break :blk false;
         f.close();
+        break :blk true;
+    } else blk: {
+        const io = b.graph.io;
+        var f = std.Io.Dir.cwd().openDir(io, "generated", .{}) catch break :blk false;
+        f.close(io);
         break :blk true;
     };
 
@@ -223,9 +230,14 @@ pub fn addCompileStep(b: *std.Build, options: compile_tpls.CompileOptions) *comp
 
 // Test the compile step
 fn addTemplateCompileTest(b: *std.Build) void {
+    if (!@hasDecl(std.Build, "GeneratedFile")) {
+        const generation = compile_tpls.addTemplateRun(b, b.path("src/template_generator.zig"), b.path("benchmarks"), &.{b.path("benchmarks/templates")});
+        b.step("test-compile", "Test template compilation build step").dependOn(&generation.run.step);
+        return;
+    }
     const compile_step = addCompileStep(b, .{
         .name = "compile-test-templates",
-        .source_dirs = &.{"examples/cli-templates-demo"},
+        .source_dirs = &.{"benchmarks/templates"},
         .output_dir = "zig-out/generated-test",
     });
 

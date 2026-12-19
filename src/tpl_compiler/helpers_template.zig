@@ -76,7 +76,7 @@ pub fn appendValue(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, value:
 /// Concatenate values into a newly allocated string.
 /// Intended for temporary values in compiled templates, typically backed by an arena.
 pub fn concat(allocator: std.mem.Allocator, parts: anytype) ![]const u8 {
-    var buf: std.ArrayList(u8) = .{};
+    var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
 
     inline for (parts) |part| {
