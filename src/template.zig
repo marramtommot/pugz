@@ -809,9 +809,9 @@ fn renderEach(allocator: Allocator, output: *std.ArrayList(u8), each: *Node, dat
 
     if (info != .@"struct") return;
 
-    inline for (info.@"struct".fields) |field| {
-        if (std.mem.eql(u8, field.name, collection_name)) {
-            const collection = @field(data, field.name);
+    inline for (comptime std.meta.fieldNames(T)) |field| {
+        if (std.mem.eql(u8, field, collection_name)) {
+            const collection = @field(data, field);
             const CollType = @TypeOf(collection);
             const coll_info = @typeInfo(CollType);
 
@@ -1119,9 +1119,9 @@ fn getRuntimeValueFromAny(value: anytype, path: []const u8) ?RuntimeValue {
             const head = trimmed[0..dot_index];
             const tail = if (dot_index < trimmed.len) trimmed[dot_index + 1 ..] else "";
 
-            inline for (@typeInfo(T).@"struct".fields) |field| {
-                if (std.mem.eql(u8, field.name, head)) {
-                    return getRuntimeValueFromAny(@field(value, field.name), tail);
+            inline for (comptime std.meta.fieldNames(T)) |field| {
+                if (std.mem.eql(u8, field, head)) {
+                    return getRuntimeValueFromAny(@field(value, field), tail);
                 }
             }
             return null;

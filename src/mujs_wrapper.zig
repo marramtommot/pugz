@@ -124,26 +124,26 @@ pub const JsRuntime = struct {
         const info = @typeInfo(T);
         if (info != .@"struct") return;
 
-        inline for (info.@"struct".fields) |field| {
-            try self.setGlobalValue(field.name, @field(data, field.name));
+        inline for (comptime std.meta.fieldNames(T)) |field| {
+            try self.setGlobalValue(field, @field(data, field));
         }
     }
 
     pub fn setGlobalFromTop(self: *Self, name: []const u8) !void {
-        const key_z = try self.allocator.dupeZ(u8, name);
+        const key_z = try self.allocator.dupeSentinel(u8, name, 0);
         defer self.allocator.free(key_z);
         js_setglobal(self.state, key_z);
     }
 
     pub fn setGlobalNumber(self: *Self, name: []const u8, value: usize) !void {
-        const key_z = try self.allocator.dupeZ(u8, name);
+        const key_z = try self.allocator.dupeSentinel(u8, name, 0);
         defer self.allocator.free(key_z);
         js_pushnumber(self.state, @as(f64, @floatFromInt(value)));
         js_setglobal(self.state, key_z);
     }
 
     pub fn getGlobalValue(self: *Self, name: []const u8) !OwnedValue {
-        const key_z = try self.allocator.dupeZ(u8, name);
+        const key_z = try self.allocator.dupeSentinel(u8, name, 0);
         defer self.allocator.free(key_z);
 
         js_getglobal(self.state, key_z);
@@ -176,10 +176,10 @@ pub const JsRuntime = struct {
     }
 
     fn loadAndCall(self: *Self, filename: []const u8, source: []const u8) !void {
-        const filename_z = try self.allocator.dupeZ(u8, filename);
+        const filename_z = try self.allocator.dupeSentinel(u8, filename, 0);
         defer self.allocator.free(filename_z);
 
-        const source_z = try self.allocator.dupeZ(u8, source);
+        const source_z = try self.allocator.dupeSentinel(u8, source, 0);
         defer self.allocator.free(source_z);
 
         if (js_ploadstring(self.state, filename_z, source_z) != 0) {
@@ -274,13 +274,13 @@ fn serializeAny(allocator: std.mem.Allocator, out: *std.ArrayList(u8), value: an
             }
             try out.append(allocator, ']');
         },
-        .@"struct" => |struct_info| {
+        .@"struct" => {
             try out.append(allocator, '{');
-            inline for (struct_info.fields, 0..) |field, i| {
+            inline for (comptime std.meta.fieldNames(T), 0..) |field, i| {
                 if (i > 0) try out.appendSlice(allocator, ", ");
-                try appendQuotedString(allocator, out, field.name);
+                try appendQuotedString(allocator, out, field);
                 try out.appendSlice(allocator, ": ");
-                try serializeAny(allocator, out, @field(value, field.name));
+                try serializeAny(allocator, out, @field(value, field));
             }
             try out.append(allocator, '}');
         },
